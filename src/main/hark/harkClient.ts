@@ -8,8 +8,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { session as electronSession, type Session } from 'electron'
+import { setTimeout as delay } from 'node:timers/promises'
+import { session as electronSession, type Cookie, type Session } from 'electron'
+import { HARK_PREVIEW_MAX_BYTES, HARK_PREVIEW_TIMEOUT_MS, harkScreenshotReference } from '@shared/harkBrowserPreview'
+import { harkProjectId } from '@shared/harkProjects'
+import { createMutex } from '@shared/proxyPool'
 import { applyProxyToPartition } from '../muse/accountProxy'
+import { guessMediaMimeFromName, inferMediaMime } from '../mediaMime'
 import { partitionForAccount } from '../webContentsViewManager'
 import { HarkWatchRegistry } from './watchRegistry'
 
@@ -17,8 +22,45 @@ export const HARK_ORIGIN = 'https://app.hark.com'
 export const HARK_API_BASE = `${HARK_ORIGIN}/api`
 export const HARK_LOGIN_URL = `${HARK_ORIGIN}/login`
 export const HARK_CLIENT_VERSION = '0.1.21'
-export const HARK_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Hark/0.1.21 Chrome/134.0.6998.88 Electron/35.1.2 Safari/537.36'
+const DEFAULT_HARK_CHROME_VERSION = '147.0.0.0'
+const DEFAULT_HARK_ELECTRON_VERSION = '45.2.1'
+
+export function buildHarkPlatformStrings(platform: NodeJS.Platform = process.platform): {
+  osToken: string
+  secChUaPlatform: '"Windows"' | '"macOS"' | '"Linux"'
+} {
+  if (platform === 'win32') {
+    return { osToken: 'Windows NT 10.0; Win64; x64', secChUaPlatform: '"Windows"' }
+  }
+  if (platform === 'darwin') {
+    return { osToken: 'Macintosh; Intel Mac OS X 10_15_7', secChUaPlatform: '"macOS"' }
+  }
+  return { osToken: 'X11; Linux x86_64', secChUaPlatform: '"Linux"' }
+}
+
+export function buildHarkUserAgent(
+  opts: { platform?: NodeJS.Platform; chromeVersion?: string; electronVersion?: string } = {}
+): string {
+  const { osToken } = buildHarkPlatformStrings(opts.platform)
+  const rawChrome = opts.chromeVersion ?? process.versions?.chrome
+  const chromeVer =
+    rawChrome && /^\d+(\.\d+)*$/.test(rawChrome) ? rawChrome : DEFAULT_HARK_CHROME_VERSION
+  const rawElectron = opts.electronVersion ?? process.versions?.electron
+  const electronVer =
+    rawElectron && /^\d+(\.\d+)*$/.test(rawElectron) ? rawElectron : DEFAULT_HARK_ELECTRON_VERSION
+  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Hark/${HARK_CLIENT_VERSION} Chrome/${chromeVer} Electron/${electronVer} Safari/537.36`
+}
+
+export function buildHarkSecChUa(chromeVersion = process.versions?.chrome): string {
+  const full =
+    chromeVersion && /^\d+(\.\d+)*$/.test(chromeVersion)
+      ? chromeVersion
+      : DEFAULT_HARK_CHROME_VERSION
+  const major = full.split('.')[0] || '147'
+  return `"Chromium";v="${major}", "Not:A-Brand";v="24"`
+}
+
+export const HARK_USER_AGENT = buildHarkUserAgent()
 
 export class HarkApiError extends Error {
   readonly status: number
@@ -90,19 +132,33 @@ export async function preparedSessionForAccount(accountId: string): Promise<Sess
   return sessionForAccount(accountId)
 }
 
-function harkClientHeaders(extra?: Record<string, string>): Record<string, string> {
+export function buildHarkClientHeaders(
+  extra?: Record<string, string>,
+  opts: {
+    platform?: NodeJS.Platform
+    chromeVersion?: string
+    electronVersion?: string
+    locale?: string
+    timezone?: string
+  } = {}
+): Record<string, string> {
+  const { secChUaPlatform } = buildHarkPlatformStrings(opts.platform)
   return {
     Accept: 'application/json',
     'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
     Origin: HARK_ORIGIN,
     Referer: `${HARK_ORIGIN}/`,
-    'User-Agent': HARK_USER_AGENT,
-    'X-Hark-Locale': localeHeader(),
-    'X-Hark-Timezone': timezoneName(),
+    'User-Agent': buildHarkUserAgent({
+      platform: opts.platform,
+      chromeVersion: opts.chromeVersion,
+      electronVersion: opts.electronVersion
+    }),
+    'X-Hark-Locale': opts.locale ?? localeHeader(),
+    'X-Hark-Timezone': opts.timezone ?? timezoneName(),
     'X-Hark-Client-Version': HARK_CLIENT_VERSION,
-    'Sec-Ch-Ua': '"Chromium";v="134", "Not:A-Brand";v="24"',
+    'Sec-Ch-Ua': buildHarkSecChUa(opts.chromeVersion),
     'Sec-Ch-Ua-Mobile': '?0',
-    'Sec-Ch-Ua-Platform': '"macOS"',
+    'Sec-Ch-Ua-Platform': secChUaPlatform,
     'Sec-Fetch-Site': 'same-origin',
     'Sec-Fetch-Mode': 'cors',
     'Sec-Fetch-Dest': 'empty',
@@ -110,7 +166,17 @@ function harkClientHeaders(extra?: Record<string, string>): Record<string, strin
   }
 }
 
+function harkClientHeaders(extra?: Record<string, string>): Record<string, string> {
+  return buildHarkClientHeaders(extra)
+}
+
 const HARK_REQUEST_TIMEOUT_MS = 30_000
+
+export class HarkRequestTimeout extends Error {
+  constructor(readonly method: string, readonly pathname: string) {
+    super(`Hark ${method} ${pathname} timed out`)
+  }
+}
 
 async function harkFetch(
   ses: Session,
@@ -120,6 +186,7 @@ async function harkFetch(
     query?: Record<string, string | undefined>
     body?: unknown
     signal?: AbortSignal
+    interactive?: boolean
   } = {}
 ): Promise<unknown> {
   const url = new URL(path.startsWith('http') ? path : `${HARK_API_BASE}${path}`)
@@ -133,22 +200,27 @@ async function harkFetch(
     init.body !== undefined ? { 'Content-Type': 'application/json' } : undefined
   )
   const method = init.method ?? (init.body !== undefined ? 'POST' : 'GET')
-  const maxAttempts = method === 'GET' ? 3 : 2
+  const maxAttempts = method === 'GET' ? (init.interactive ? 2 : 3) : 1
   let lastErr: unknown
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) {
-      await new Promise((r) => setTimeout(r, 350 * attempt))
+      await delay(350 * attempt, undefined, { signal: init.signal })
     }
+    init.signal?.throwIfAborted()
     // Every attempt gets its own deadline; a stalled request used to leave
     // the bubble on "Sending" and the account `pending` until restart.
-    const deadline = AbortSignal.timeout(HARK_REQUEST_TIMEOUT_MS)
+    const deadline = AbortSignal.timeout(init.interactive ? 12_000 : HARK_REQUEST_TIMEOUT_MS)
     const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
     try {
       const response = await ses.fetch(url.toString(), {
         method,
+        credentials: 'include',
         headers,
         body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        // API JSON must always be fresh: never let Chromium's HTTP cache
+        // answer a re-fetch (e.g. `GET /conversations` for the project list).
+        cache: 'no-store',
         signal
       })
 
@@ -177,7 +249,7 @@ async function harkFetch(
       lastErr = err
       if (init.signal?.aborted || err instanceof HarkApiError) throw err
       // A write that timed out may already have landed: don't send it twice.
-      if (deadline.aborted && method !== 'GET') throw new Error(`Hark ${method} ${url.pathname} timed out`)
+      if (deadline.aborted && method !== 'GET') throw new HarkRequestTimeout(method, url.pathname)
       if (attempt + 1 >= maxAttempts) throw err
     }
   }
@@ -204,9 +276,21 @@ export async function callHarkApi(
 
 export async function getAuthSession(accountId: string): Promise<HarkAuthSession> {
   const ses = await preparedSessionForAccount(accountId)
-  const data = await harkFetch(ses, '/auth/get-session')
+  const data = await harkFetch(ses, '/auth/get-session', { interactive: true })
   if (data == null) return null
-  if (typeof data !== 'object') return null
+  if (typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Hark returned an invalid session response')
+  }
+  const rec = data as Record<string, unknown>
+  if (rec['user'] || rec['session']) {
+    return data as HarkAuthSession
+  }
+  if (rec['data'] && typeof rec['data'] === 'object') {
+    const inner = rec['data'] as Record<string, unknown>
+    if (inner['user'] || inner['session']) {
+      return inner as unknown as HarkAuthSession
+    }
+  }
   return data as HarkAuthSession
 }
 
@@ -227,7 +311,7 @@ export function extractHandle(session: HarkAuthSession): {
 export function looksLikeSessionCookie(name: string): boolean {
   if (name === '__Secure-hark.state' || name === '__Secure-hark.region_flow') return false
   if (name.startsWith('__Secure-hark.')) return true
-  if (/^better-auth\.session/i.test(name)) return true
+  if (/^(?:(?:__Secure|__Host)-)?better-auth\.session/i.test(name)) return true
   if (/hark.*session/i.test(name) && !/state|region/i.test(name)) return true
   return false
 }
@@ -246,9 +330,11 @@ export async function listSessionCookieNames(accountId: string): Promise<string[
  * Import Hark session cookies from a standard Cookie header string,
  * JSON cookie array, or raw `__Secure-hark.session_token` value.
  */
-export async function importHarkCredentials(accountId: string, rawInput: string): Promise<boolean> {
+export async function importHarkCredentials(
+  accountId: string, rawInput: string, verify: () => Promise<HarkAuthSession>
+): Promise<HarkAuthSession> {
   const trimmed = rawInput.trim().replace(/^Cookie:\s*/i, '')
-  if (!trimmed) return false
+  if (!trimmed) return null
   const ses = await preparedSessionForAccount(accountId)
   const exp = Math.floor(Date.now() / 1000) + 86400 * 30
   const pairs: Array<{ name: string; value: string; domain?: string; path?: string }> = []
@@ -292,25 +378,78 @@ export async function importHarkCredentials(accountId: string, rawInput: string)
     }
   }
 
-  if (pairs.length === 0) return false
-  for (const c of pairs) {
-    try {
-      await ses.cookies.set({
-        url: HARK_ORIGIN + (c.path?.startsWith('/') ? c.path : '/'),
-        domain: c.domain || 'app.hark.com',
-        name: c.name,
-        value: c.value,
-        path: c.path || '/',
-        secure: true,
-        httpOnly: true,
-        expirationDate: exp
-      })
-    } catch {
-      /* ignore individual cookie errors */
+  if (pairs.length === 0) return null
+  const harkCookies = async () => (await ses.cookies.get({})).filter((c) => isHarkCookieDomain(c.domain))
+  const before = await harkCookies()
+  let verified: HarkAuthSession = null
+  try {
+    // Verify the staged credentials independently of any previously signed-in session.
+    for (const cookie of before) {
+      if (looksLikeSessionCookie(cookie.name)) await setHarkCookie(ses, cookie, 1)
     }
+    let staged = false
+    for (const c of pairs) {
+      const domain = c.domain || 'app.hark.com'
+      if (!isHarkCookieDomain(domain)) continue
+      try {
+        await setHarkCookie(ses, {
+          ...c, domain, hostOnly: c.name.startsWith('__Host-'),
+          path: c.path?.startsWith('/') ? c.path : '/',
+          secure: true, httpOnly: true, sameSite: 'lax', expirationDate: exp
+        })
+        staged = true
+      } catch {
+        /* Other entries in a browser export may still be usable. */
+      }
+    }
+    if (staged) verified = await verify()
+    return verified
+  } finally {
+    if (!verified) {
+      const after = await harkCookies()
+      const original = new Map(before.map((cookie) => [harkCookieKey(cookie), cookie]))
+      const current = new Map(after.map((cookie) => [harkCookieKey(cookie), cookie]))
+      for (const [key, cookie] of current) {
+        if (!original.has(key)) await setHarkCookie(ses, cookie, 1)
+      }
+      for (const [key, cookie] of original) {
+        if (JSON.stringify(cookie) !== JSON.stringify(current.get(key))) await setHarkCookie(ses, cookie)
+      }
+    }
+    await ses.cookies.flushStore().catch(() => undefined)
   }
-  await ses.cookies.flushStore().catch(() => undefined)
-  return true
+}
+
+function isHarkCookieDomain(domain?: string): boolean {
+  return /^(?:[\w-]+\.)*hark\.com$/i.test(domain?.replace(/^\./, '') ?? '')
+}
+
+function harkCookieKey(cookie: Cookie): string {
+  return JSON.stringify([cookie.domain, cookie.path, cookie.name])
+}
+
+function setHarkCookie(ses: Session, cookie: Cookie, expirationDate = cookie.expirationDate): Promise<void> {
+  const host = cookie.domain?.replace(/^\./, '') || 'app.hark.com'
+  const path = cookie.path || '/'
+  const url = new URL(`https://${host}`)
+  url.pathname = path
+  return ses.cookies.set({
+    url: url.href, path, name: cookie.name, value: cookie.value,
+    domain: cookie.hostOnly ? undefined : cookie.domain,
+    secure: cookie.secure, httpOnly: cookie.httpOnly, sameSite: cookie.sameSite, expirationDate
+  })
+}
+
+const credentialLocks = new Map<string, { run: ReturnType<typeof createMutex>; pending: number }>()
+
+export function withHarkCredentials<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+  let lock = credentialLocks.get(accountId)
+  if (!lock) credentialLocks.set(accountId, (lock = { run: createMutex(), pending: 0 }))
+  lock.pending++
+  return lock.run(async () => {
+    try { return await fn() }
+    finally { if (--lock.pending === 0) credentialLocks.delete(accountId) }
+  })
 }
 
 export async function clearHarkAccount(accountId: string): Promise<void> {
@@ -328,32 +467,36 @@ export async function clearHarkAccount(accountId: string): Promise<void> {
  * Fetch the full conversation transcript via `/api/sync/poll?first=1`
  * (since `/conversations/main` only returns `{ conversationId }` metadata).
  */
+export async function pollHarkConversation(
+  ses: Session,
+  conversationId: string,
+  manager: string,
+  options: { first: boolean; cursor?: string; floor?: string; signal?: AbortSignal }
+): Promise<{ frames?: string[]; cursor?: string; floor?: string } | null> {
+  return await harkFetch(ses, '/sync/poll', {
+    method: 'GET',
+    query: {
+      conversationId, manager, v: '2', mode: 'in_tab', dial: 'initial',
+      first: options.first ? '1' : undefined,
+      cursor: options.cursor, floor: options.floor
+    },
+    signal: options.signal
+  }) as { frames?: string[]; cursor?: string; floor?: string } | null
+}
+
 export async function fetchConversationSnapshotSummary(
   accountId: string,
-  conversationId: string
+  conversationId: string,
+  signal?: AbortSignal
 ): Promise<HarkConversationSnapshotSummary> {
   const ses = await preparedSessionForAccount(accountId)
   const managerId = randomUUID()
   const syncState = new HarkConversationSyncState()
-  try {
-    const pollRes = (await harkFetch(ses, '/sync/poll', {
-      method: 'GET',
-      query: {
-        conversationId,
-        v: '2',
-        manager: managerId,
-        mode: 'in_tab',
-        dial: 'initial',
-        first: '1'
-      }
-    })) as { frames?: string[] } | null
-    if (pollRes && Array.isArray(pollRes.frames)) {
-      for (const frame of pollRes.frames) {
-        syncState.applyFrame(frame)
-      }
+  const pollRes = await pollHarkConversation(ses, conversationId, managerId, { first: true, signal })
+  if (pollRes && Array.isArray(pollRes.frames)) {
+    for (const frame of pollRes.frames) {
+      syncState.applyFrame(frame)
     }
-  } catch {
-    /* ignore */
   }
   return {
     conversationId,
@@ -374,8 +517,8 @@ export async function fetchConversationSnapshotMessages(
   return snap.messages
 }
 
-export async function getProfile(accountId: string): Promise<unknown> {
-  return harkFetch(await preparedSessionForAccount(accountId), '/profile')
+export async function getProfile(accountId: string, interactive = false): Promise<unknown> {
+  return harkFetch(await preparedSessionForAccount(accountId), '/profile', { interactive })
 }
 
 export async function listConversations(accountId: string): Promise<unknown> {
@@ -384,10 +527,12 @@ export async function listConversations(accountId: string): Promise<unknown> {
 
 export async function getMainConversation(
   accountId: string,
-  timezone = timezoneName()
+  timezone = timezoneName(),
+  signal?: AbortSignal
 ): Promise<unknown> {
   return harkFetch(await preparedSessionForAccount(accountId), '/conversations/main', {
-    query: { timezone }
+    query: { timezone },
+    signal
   })
 }
 
@@ -441,7 +586,8 @@ export async function uploadHarkAttachment(
   const putRes = await ses.fetch(uploadUrl, {
     method: 'PUT',
     headers: { 'Content-Type': String(presign?.['content_type'] ?? contentType) },
-    body: new Uint8Array(bytes)
+    body: new Uint8Array(bytes),
+    signal: AbortSignal.timeout(HARK_REQUEST_TIMEOUT_MS)
   })
   if (!putRes.ok) {
     throw new Error(`Hark S3 upload failed (${putRes.status})`)
@@ -469,33 +615,77 @@ export async function uploadHarkAttachment(
   }
 }
 
+function extractPresignedUrl(presigned: unknown, key: string): string {
+  if (!presigned || typeof presigned !== 'object') return ''
+  const rec = presigned as Record<string, unknown>
+  for (const direct of ['url', 'download_url', 'downloadUrl', 'signedUrl', 'signed_url']) {
+    if (typeof rec[direct] === 'string' && /^https?:\/\//i.test(rec[direct] as string)) {
+      return rec[direct] as string
+    }
+  }
+  const container = (rec['urls'] ?? rec['data'] ?? rec) as unknown
+  if (Array.isArray(container)) {
+    const first = container.find((u) => typeof u === 'string' && /^https?:\/\//i.test(u))
+    if (typeof first === 'string') return first
+  } else if (container && typeof container === 'object') {
+    const map = container as Record<string, unknown>
+    if (typeof map[key] === 'string' && /^https?:\/\//i.test(map[key] as string)) {
+      return map[key] as string
+    }
+    const firstVal = Object.values(map).find((v) => typeof v === 'string' && /^https?:\/\//i.test(v))
+    if (typeof firstVal === 'string') return firstVal
+  }
+  return ''
+}
+
 export async function downloadHarkArtifact(
   accountId: string,
-  opts: { url?: string; fileId?: string; name?: string }
+  opts: { url?: string; fileId?: string; name?: string; signal?: AbortSignal; preview?: boolean }
 ): Promise<{
   dataBase64: string
   mimeType: string
   filename: string
   text?: string
 }> {
+  const timeout = opts.preview ? AbortSignal.timeout(HARK_PREVIEW_TIMEOUT_MS) : undefined
+  const signal = timeout && opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout ?? opts.signal
   const ses = await preparedSessionForAccount(accountId)
-  const reference = opts.url?.trim() || opts.fileId?.replace(/^(harkatt|harkfile):\/\//i, '').trim() || ''
+  signal?.throwIfAborted()
+  const preview = opts.preview ? harkScreenshotReference(opts.fileId, opts.url) : undefined
+  const fileId = preview ? preview.screenshotKey : opts.fileId
+  const reference = (preview ? preview.screenshotUrl : opts.url)?.trim() || fileId?.replace(/^(harkatt|harkfile):\/\//i, '').trim() || ''
   let targetUrl = reference.startsWith('/') ? new URL(reference, HARK_ORIGIN).toString() : reference
   if (!/^https?:\/\//i.test(targetUrl)) targetUrl = ''
 
-  if (!targetUrl && opts.fileId) {
-    const key = opts.fileId.replace(/^(harkatt|harkfile):\/\//i, '').trim()
+  if (!targetUrl && fileId) {
+    const key = fileId.replace(/^(harkatt|harkfile):\/\//i, '').trim()
     if (!/^https?:\/\//i.test(key)) {
-      try {
-        const presigned = (await harkFetch(ses, '/images/presign', {
-          method: 'POST',
-          body: { keys: [key] }
-        })) as Record<string, unknown>
-        const urls = (presigned?.['urls'] ?? presigned?.['data'] ?? presigned) as Record<string, unknown> | undefined
-        const resolved = urls && typeof urls[key] === 'string' ? (urls[key] as string) : ''
-        if (resolved) targetUrl = resolved
-      } catch {
-        /* fall through */
+      for (const endpoint of ['/images/presign', '/files/presign']) {
+        if (targetUrl) break
+        try {
+          const presigned = await harkFetch(ses, endpoint, {
+            method: 'POST',
+            body: { keys: [key] },
+            signal
+          })
+          const resolved = extractPresignedUrl(presigned, key)
+          if (resolved) targetUrl = resolved
+        } catch {
+          signal?.throwIfAborted()
+        }
+      }
+      if (!targetUrl) {
+        try {
+          const presigned = await harkFetch(ses, '/files/download', {
+            method: 'GET',
+            query: { key },
+            signal
+          })
+          const resolved = extractPresignedUrl(presigned, key)
+          if (resolved) targetUrl = resolved
+        } catch {
+          signal?.throwIfAborted()
+        }
       }
     }
   }
@@ -504,22 +694,54 @@ export async function downloadHarkArtifact(
     throw new Error('Hark artifact URL or S3 key could not be resolved')
   }
 
-  const res = await ses.fetch(targetUrl)
+  const res = signal ? await ses.fetch(targetUrl, { signal }) : await ses.fetch(targetUrl)
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined)
     throw new Error(`Hark artifact download failed (${res.status})`)
   }
-  const ab = await res.arrayBuffer()
-  const buf = Buffer.from(ab)
-  const contentType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream'
+  const buf = opts.preview ? await readHarkPreview(res, signal!) : Buffer.from(await res.arrayBuffer())
   const filename = opts.name || targetUrl.split('?')[0]?.split('/').pop() || 'artifact'
+  const contentType = inferMediaMime({
+    headerMime: res.headers.get('content-type') ?? undefined,
+    nameOrPath: filename,
+    bytes: buf
+  })
   const isText = /^(text\/|application\/(json|javascript|xml|x-yaml|csv|sql))/i.test(contentType) ||
     /\.(md|markdown|txt|json|csv|html|htm|py|ts|tsx|js|sh|yaml|yml|sql)$/i.test(filename)
+  if (opts.preview && (!buf.length || !contentType.startsWith('image/'))) throw new Error('Hark screenshot unavailable')
 
   return {
     dataBase64: buf.toString('base64'),
     mimeType: contentType,
     filename,
     ...(isText ? { text: buf.toString('utf8') } : {})
+  }
+}
+
+async function readHarkPreview(response: Response, signal: AbortSignal): Promise<Buffer> {
+  const reader = response.body?.getReader()
+  if (!reader) return Buffer.alloc(0)
+  const cancel = () => { void reader.cancel().catch(() => undefined) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    signal.throwIfAborted()
+    if (Number(response.headers.get('content-length')) > HARK_PREVIEW_MAX_BYTES) {
+      throw new Error('Hark screenshot exceeds 8 MiB')
+    }
+    const chunks: Uint8Array[] = []
+    let size = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) return Buffer.concat(chunks, size)
+      size += value.byteLength
+      if (size > HARK_PREVIEW_MAX_BYTES) throw new Error('Hark screenshot exceeds 8 MiB')
+      chunks.push(value)
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
 }
 
@@ -641,11 +863,21 @@ export interface HarkConversationSnapshotSummary {
  */
 export class HarkConversationSyncState {
   readonly messages = new Map<string, HarkChatMessage>()
-  readonly windows = new Map<string, Record<string, unknown>>()
   readonly asks = new Map<string, Record<string, unknown>>()
   readonly order: string[] = []
+  private readonly panelsByWindow = new Map<string, Map<string | symbol, Record<string, unknown>>>()
+  historyRevision = 0
   activeActivity: string | null = null
   narration: string | null = null
+
+  private setWindowPanels(id: string, raw: unknown): void {
+    const panels = new Map<string | symbol, Record<string, unknown>>()
+    for (const panel of Array.isArray(raw) ? raw : []) {
+      if (!panel || typeof panel !== 'object') continue
+      panels.set(panel.dispatchId ? String(panel.dispatchId) : Symbol(), panel)
+    }
+    this.panelsByWindow.set(id, panels)
+  }
 
   applyFrame(rawFrame: string): boolean {
     let parsed: Record<string, unknown>
@@ -654,13 +886,14 @@ export class HarkConversationSyncState {
     } catch {
       return false
     }
+    if (!parsed || typeof parsed !== 'object') return false
     const type = parsed['type']
     if (type !== 'snapshot' && type !== 'patches') return false
 
     if (type === 'snapshot') {
       const data = (parsed['data'] ?? {}) as Record<string, unknown>
       this.messages.clear()
-      this.windows.clear()
+      this.panelsByWindow.clear()
       this.asks.clear()
       this.order.length = 0
       this.activeActivity = typeof data['activeActivity'] === 'string' ? data['activeActivity'] : null
@@ -669,7 +902,7 @@ export class HarkConversationSyncState {
       if (data['windows'] && typeof data['windows'] === 'object') {
         for (const [wid, wval] of Object.entries(data['windows'] as Record<string, unknown>)) {
           if (wval && typeof wval === 'object') {
-            this.windows.set(wid, wval as Record<string, unknown>)
+            this.setWindowPanels(wid, (wval as Record<string, unknown>)['panels'])
           }
         }
       }
@@ -706,12 +939,14 @@ export class HarkConversationSyncState {
           this.order.push(m.id)
         }
       }
+      this.historyRevision++
       return true
     }
 
     // type === 'patches'
     const patches = Array.isArray(parsed['data']) ? (parsed['data'] as Array<Record<string, unknown>>) : []
     let changed = false
+    let activityChanged = false
     for (const p of patches) {
       const op = String(p['op'] ?? '')
       if (op === 'entry_add' || op === 'message_add') {
@@ -720,7 +955,7 @@ export class HarkConversationSyncState {
         const val = (p['value'] ?? {}) as Record<string, unknown>
         if (!id) continue
         if (entryKind === 'window') {
-          this.windows.set(id, val)
+          this.setWindowPanels(id, val['panels'])
           changed = true
           continue
         }
@@ -735,9 +970,8 @@ export class HarkConversationSyncState {
       } else if (op === 'window_update') {
         const id = String(p['id'] ?? '')
         const fields = (p['fields'] ?? {}) as Record<string, unknown>
-        const prev = this.windows.get(id) ?? {}
-        if (id) {
-          this.windows.set(id, { ...prev, ...fields })
+        if (id && ('panels' in fields || !this.panelsByWindow.has(id))) {
+          this.setWindowPanels(id, fields['panels'])
           changed = true
         }
       } else if (op === 'ask_update') {
@@ -750,19 +984,21 @@ export class HarkConversationSyncState {
         }
       } else if (op === 'panel_add' || op === 'panel_update') {
         const id = String(p['id'] ?? p['messageId'] ?? '')
-        const w = this.windows.get(id)
-        if (w) {
-          const panels = Array.isArray(w['panels']) ? [...(w['panels'] as Record<string, unknown>[])] : []
+        const panels = this.panelsByWindow.get(id)
+        if (panels) {
           if (op === 'panel_add' && p['value'] && typeof p['value'] === 'object') {
-            panels.push(p['value'] as Record<string, unknown>)
+            const panel = p['value'] as Record<string, unknown>
+            panels.set(panel['dispatchId'] ? String(panel['dispatchId']) : Symbol(), panel)
+            changed = true
           } else if (op === 'panel_update') {
             const did = String(p['dispatchId'] ?? '')
             const fields = (p['fields'] ?? {}) as Record<string, unknown>
-            const idx = panels.findIndex((pn) => String(pn['dispatchId'] ?? '') === did)
-            if (idx >= 0) panels[idx] = { ...panels[idx]!, ...fields }
+            const panel = panels.get(did)
+            if (panel) {
+              panels.set(did, { ...panel, ...fields })
+              changed = true
+            }
           }
-          this.windows.set(id, { ...w, panels })
-          changed = true
         }
       } else if (op === 'message_update') {
         const id = String(p['id'] ?? p['messageId'] ?? '')
@@ -774,9 +1010,7 @@ export class HarkConversationSyncState {
             (typeof fields['content'] === 'string' && fields['content']) ||
             (typeof fields['text'] === 'string' && fields['text']) ||
             (fields['presentation'] ? patched.content : undefined)
-          const terminalJob =
-            typeof fields['jobStatus'] === 'string' &&
-            /^(completed|cancelled|failed|interrupted|cost_capped)$/i.test(fields['jobStatus'])
+          const terminalJob = harkJobOutcome(fields['jobStatus'])
           const nextStreaming =
             typeof fields['isStreaming'] === 'boolean'
               ? fields['isStreaming']
@@ -811,7 +1045,8 @@ export class HarkConversationSyncState {
             delete updated.narration
           }
           this.messages.set(id, updated)
-          changed = true
+          if (Object.keys(fields).some((key) => key !== 'narration' && key !== 'thought')) changed = true
+          else activityChanged = true
         } else if (id) {
           this.messages.set(id, normalizeSyncMessage(id, fields))
           if (!this.order.includes(id)) this.order.push(id)
@@ -828,9 +1063,12 @@ export class HarkConversationSyncState {
           const input = (val['input'] ?? {}) as Record<string, unknown>
           const progressMeta = ((val['progress'] as Record<string, unknown> | undefined)?.['metadata'] ?? {}) as Record<string, unknown>
           const prevTools = existing.toolCalls ?? []
+          const extraArts = extractHarkArtifactsFromRaw(val)
+          const nextArts = mergeHarkArtifacts(existing.artifacts, extraArts)
           if (dispatchId && !prevTools.some((t) => t.dispatchId === dispatchId)) {
             this.messages.set(id, {
               ...existing,
+              ...(nextArts ? { artifacts: nextArts } : {}),
               toolCalls: [
                 ...prevTools,
                 {
@@ -845,6 +1083,9 @@ export class HarkConversationSyncState {
               ]
             })
             changed = true
+          } else if (nextArts && nextArts !== existing.artifacts) {
+            this.messages.set(id, { ...existing, artifacts: nextArts })
+            changed = true
           }
         }
       } else if (op === 'tool_update') {
@@ -852,25 +1093,35 @@ export class HarkConversationSyncState {
         const dispatchId = String(p['dispatchId'] ?? '')
         const fields = (p['fields'] ?? {}) as Record<string, unknown>
         const existing = this.messages.get(id)
-        if (existing?.toolCalls) {
-          this.messages.set(id, {
-            ...existing,
-            toolCalls: existing.toolCalls.map((tc) =>
-              tc.dispatchId === dispatchId
+        if (existing) {
+          const extraArts = extractHarkArtifactsFromRaw(fields)
+          const nextArts = mergeHarkArtifacts(existing.artifacts, extraArts)
+          const hasToolMatch = Boolean(existing.toolCalls?.some((tc) => tc.dispatchId === dispatchId))
+          if (hasToolMatch || (nextArts && nextArts !== existing.artifacts)) {
+            this.messages.set(id, {
+              ...existing,
+              ...(nextArts ? { artifacts: nextArts } : {}),
+              ...(existing.toolCalls
                 ? {
-                    ...tc,
-                    status: String(fields['status'] ?? tc.status),
-                    screenshotKey: String(fields['screenshotKey'] ?? tc.screenshotKey ?? '') || undefined,
-                    screenshotUrl: String(fields['screenshotUrl'] ?? tc.screenshotUrl ?? '') || undefined
+                    toolCalls: existing.toolCalls.map((tc) =>
+                      tc.dispatchId === dispatchId
+                        ? {
+                            ...tc,
+                            status: String(fields['status'] ?? tc.status),
+                            screenshotKey: String(fields['screenshotKey'] ?? tc.screenshotKey ?? '') || undefined,
+                            screenshotUrl: String(fields['screenshotUrl'] ?? tc.screenshotUrl ?? '') || undefined
+                          }
+                        : tc
+                    )
                   }
-                : tc
-            )
-          })
-          changed = true
+                : {})
+            })
+            changed = true
+          }
         }
       } else if (op === 'narration_update') {
         this.narration = typeof p['value'] === 'string' ? p['value'] : null
-        changed = true
+        activityChanged = true
       } else if (op === 'active_activity_set') {
         const v = p['value']
         this.activeActivity =
@@ -879,10 +1130,11 @@ export class HarkConversationSyncState {
             : v && typeof v === 'object'
               ? String((v as Record<string, unknown>)['label'] ?? (v as Record<string, unknown>)['type'] ?? '')
               : null
-        changed = true
+        activityChanged = true
       }
     }
-    return changed
+    if (changed) this.historyRevision++
+    return changed || activityChanged
   }
 
   orderedMessages(): HarkChatMessage[] {
@@ -890,12 +1142,12 @@ export class HarkConversationSyncState {
   }
 
   extractPanels(): HarkActivityPanel[] {
-    const out: HarkActivityPanel[] = []
+    const out = new Map<string, HarkActivityPanel>()
     const pushPanel = (raw: Record<string, unknown>) => {
-      const dispatchId = String(raw['dispatchId'] ?? raw['id'] ?? `panel_${out.length}`)
-      if (out.some((x) => x.dispatchId === dispatchId)) return
+      const dispatchId = String(raw['dispatchId'] ?? raw['id'] ?? `panel_${out.size}`)
+      if (out.has(dispatchId)) return
       const screenshot = (raw['screenshot'] ?? {}) as Record<string, unknown>
-      out.push({
+      out.set(dispatchId, {
         dispatchId,
         kind: String(raw['kind'] ?? raw['type'] ?? 'browser'),
         status: String(raw['status'] ?? 'active'),
@@ -903,18 +1155,25 @@ export class HarkConversationSyncState {
         url: String(raw['url'] ?? '') || undefined,
         liveViewUrl: String(raw['liveViewUrl'] ?? '') || undefined,
         screenshotKey: String(screenshot['key'] ?? raw['screenshotKey'] ?? '') || undefined,
-        screenshotUrl: String(screenshot['downloadUrl'] ?? raw['previewUrl'] ?? '') || undefined,
+        screenshotUrl: String(screenshot['downloadUrl'] ?? raw['screenshotUrl'] ?? raw['previewUrl'] ?? '') || undefined,
         command: String(raw['command'] ?? '') || undefined
       })
     }
-    for (const w of this.windows.values()) {
-      const panels = Array.isArray(w['panels']) ? (w['panels'] as Record<string, unknown>[]) : []
-      for (const p of panels) if (p && typeof p === 'object') pushPanel(p)
+    for (const panels of this.panelsByWindow.values()) {
+      for (const panel of panels.values()) pushPanel(panel)
     }
     for (const m of this.messages.values()) {
       for (const tc of m.toolCalls ?? []) {
         if (tc.screenshotKey || tc.screenshotUrl || tc.url || tc.command || /browser|computer|shell|coding/i.test(tc.name)) {
-          out.push({
+          const panel = out.get(tc.dispatchId)
+          if (panel) {
+            if (!panel.screenshotKey && !panel.screenshotUrl) {
+              panel.screenshotKey = tc.screenshotKey
+              panel.screenshotUrl = tc.screenshotUrl
+            }
+            continue
+          }
+          out.set(tc.dispatchId, {
             dispatchId: tc.dispatchId,
             kind: tc.name,
             status: tc.status,
@@ -926,7 +1185,7 @@ export class HarkConversationSyncState {
         }
       }
     }
-    return out
+    return [...out.values()]
   }
 
   extractAsks(): HarkPendingAsk[] {
@@ -1046,6 +1305,179 @@ function formatPresentationMarkdown(presRaw: unknown): string {
   return ''
 }
 
+type HarkArtifactItem = NonNullable<HarkChatMessage['artifacts']>[number]
+
+function mergeHarkArtifacts(
+  existing: HarkArtifactItem[] | undefined,
+  incoming: HarkArtifactItem[]
+): HarkArtifactItem[] | undefined {
+  if (incoming.length === 0) return existing
+  const out = [...(existing ?? [])]
+  const seen = new Set(out.map((a) => a.s3Key || a.downloadUrl || a.path))
+  let changed = false
+  for (const item of incoming) {
+    const key = item.s3Key || item.downloadUrl || item.path
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+    changed = true
+  }
+  return changed ? out : existing
+}
+
+function extractHarkArtifactsFromRaw(raw: Record<string, unknown>): HarkArtifactItem[] {
+  const out: HarkArtifactItem[] = []
+  const seen = new Set<string>()
+  const push = (item: HarkArtifactItem) => {
+    const key = item.s3Key || item.downloadUrl || item.path
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push(item)
+  }
+
+  const pushEntry = (entry: unknown, defaultKindMime?: string) => {
+    if (!entry) return
+    if (typeof entry === 'string') {
+      const s = entry.trim()
+      if (!s) return
+      const isHttp = /^https?:\/\//i.test(s)
+      const name = s.split(/[?#]/, 1)[0]?.split('/').pop() || s
+      push({
+        name,
+        path: s,
+        s3Key: isHttp ? undefined : s,
+        downloadUrl: isHttp ? s : undefined,
+        mimeType: guessMediaMimeFromName(name) || defaultKindMime
+      })
+      return
+    }
+    if (typeof entry !== 'object' || Array.isArray(entry)) return
+    const o = entry as Record<string, unknown>
+    const s3Key =
+      (typeof o['s3Key'] === 'string' && o['s3Key']) ||
+      (typeof o['s3_key'] === 'string' && o['s3_key']) ||
+      (typeof o['key'] === 'string' && o['key']) ||
+      (typeof o['imageKey'] === 'string' && o['imageKey']) ||
+      (typeof o['videoKey'] === 'string' && o['videoKey']) ||
+      undefined
+    const downloadUrl =
+      (typeof o['downloadUrl'] === 'string' && o['downloadUrl']) ||
+      (typeof o['download_url'] === 'string' && o['download_url']) ||
+      (typeof o['previewUrl'] === 'string' && o['previewUrl']) ||
+      (typeof o['preview_url'] === 'string' && o['preview_url']) ||
+      (typeof o['imageUrl'] === 'string' && o['imageUrl']) ||
+      (typeof o['image_url'] === 'string' && o['image_url']) ||
+      (typeof o['videoUrl'] === 'string' && o['videoUrl']) ||
+      (typeof o['video_url'] === 'string' && o['video_url']) ||
+      (typeof o['mediaUrl'] === 'string' && o['mediaUrl']) ||
+      (typeof o['media_url'] === 'string' && o['media_url']) ||
+      (typeof o['url'] === 'string' && /^https?:\/\//i.test(o['url']) ? o['url'] : undefined) ||
+      undefined
+    const rawPath =
+      (typeof o['path'] === 'string' && o['path']) ||
+      (typeof o['filePath'] === 'string' && o['filePath']) ||
+      (typeof o['file_path'] === 'string' && o['file_path']) ||
+      (typeof o['name'] === 'string' && o['name']) ||
+      downloadUrl ||
+      s3Key ||
+      ''
+    if (!rawPath && !s3Key && !downloadUrl) return
+    const name =
+      (typeof o['name'] === 'string' && o['name']) ||
+      (typeof o['filename'] === 'string' && o['filename']) ||
+      (typeof o['title'] === 'string' && o['title']) ||
+      rawPath.split(/[?#]/, 1)[0]?.split('/').pop() ||
+      'artifact'
+    const rawMime =
+      (typeof o['mediaType'] === 'string' && o['mediaType']) ||
+      (typeof o['media_type'] === 'string' && o['media_type']) ||
+      (typeof o['mimeType'] === 'string' && o['mimeType']) ||
+      (typeof o['mime_type'] === 'string' && o['mime_type']) ||
+      (typeof o['contentType'] === 'string' && o['contentType']) ||
+      (typeof o['content_type'] === 'string' && o['content_type']) ||
+      undefined
+    const mimeType = rawMime || guessMediaMimeFromName(name || rawPath) || defaultKindMime
+    const sizeBytes =
+      typeof o['size'] === 'number'
+        ? o['size']
+        : typeof o['sizeBytes'] === 'number'
+          ? o['sizeBytes']
+          : typeof o['size_bytes'] === 'number'
+            ? o['size_bytes']
+            : undefined
+    push({
+      name,
+      path: rawPath || s3Key || downloadUrl!,
+      s3Key,
+      downloadUrl,
+      mimeType,
+      sizeBytes
+    })
+  }
+
+  const listKeys: Array<[string, string | undefined]> = [
+    ['artifactKeys', undefined],
+    ['artifact_keys', undefined],
+    ['artifacts', undefined],
+    ['attachments', undefined],
+    ['files', undefined],
+    ['media', undefined],
+    ['imageStack', 'image/png'],
+    ['image_stack', 'image/png'],
+    ['images', 'image/png'],
+    ['videos', 'video/mp4']
+  ]
+  for (const [k, defMime] of listKeys) {
+    const val = raw[k]
+    if (Array.isArray(val)) {
+      for (const item of val) pushEntry(item, defMime)
+    } else if (val && typeof val === 'object') {
+      const objVal = val as Record<string, unknown>
+      if (Array.isArray(objVal['items'])) {
+        for (const item of objVal['items']) pushEntry(item, defMime)
+      } else if (Array.isArray(objVal['images'])) {
+        for (const item of objVal['images']) pushEntry(item, 'image/png')
+      } else {
+        pushEntry(objVal, defMime)
+      }
+    }
+  }
+
+  // Presentation media payloads (image / gallery / image_stack / video / audio / file / artifact)
+  const pres = raw['presentation']
+  if (pres && typeof pres === 'object' && !Array.isArray(pres)) {
+    const p = pres as Record<string, unknown>
+    const kind = String(p['kind'] ?? '').toLowerCase()
+    const isMediaKind = /^(image|images|image_stack|gallery|video|audio|media|file|artifact)$/i.test(kind)
+    const nested = p[kind] ?? (isMediaKind ? p : undefined)
+    if (nested && typeof nested === 'object') {
+      const defMime =
+        kind.includes('image') || kind === 'gallery'
+          ? 'image/png'
+          : kind === 'video'
+            ? 'video/mp4'
+            : kind === 'audio'
+              ? 'audio/mpeg'
+              : undefined
+      if (Array.isArray(nested)) {
+        for (const item of nested) pushEntry(item, defMime)
+      } else {
+        const no = nested as Record<string, unknown>
+        for (const sub of ['items', 'images', 'videos', 'files', 'media', 'artifacts']) {
+          if (Array.isArray(no[sub])) {
+            for (const item of no[sub] as unknown[]) {
+              pushEntry(item, sub === 'videos' ? 'video/mp4' : sub === 'images' ? 'image/png' : defMime)
+            }
+          }
+        }
+        pushEntry(no, defMime)
+      }
+    }
+  }
+
+  return out
+}
+
 function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkChatMessage {
   const rawContent =
     (typeof raw['content'] === 'string' && raw['content']) ||
@@ -1067,7 +1499,7 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
 
   const toolCallsRaw = Array.isArray(raw['toolCalls']) ? (raw['toolCalls'] as Record<string, unknown>[]) : []
   const toolCalls: NonNullable<HarkChatMessage['toolCalls']> = []
-  const artifacts: NonNullable<HarkChatMessage['artifacts']> = []
+  let artifacts: HarkArtifactItem[] = []
 
   for (const tc of toolCallsRaw) {
     if (!tc || typeof tc !== 'object') continue
@@ -1090,36 +1522,11 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
       result: typeof tc['result'] === 'string' ? tc['result'].slice(0, 500) : undefined
     })
 
-    const artKeys = Array.isArray(tc['artifactKeys']) ? (tc['artifactKeys'] as Record<string, unknown>[]) : []
-    for (const ak of artKeys) {
-      if (!ak || typeof ak !== 'object') continue
-      const path = String(ak['path'] ?? '')
-      if (!path) continue
-      artifacts.push({
-        name: path.split('/').pop() || path,
-        path,
-        s3Key: typeof ak['s3_key'] === 'string' ? ak['s3_key'] : undefined,
-        downloadUrl: typeof ak['download_url'] === 'string' ? ak['download_url'] : undefined
-      })
-    }
+    artifacts = mergeHarkArtifacts(artifacts, extractHarkArtifactsFromRaw(tc)) ?? artifacts
   }
 
-  // Also include message-level attachments / imageStack
-  const attsRaw = Array.isArray(raw['attachments']) ? (raw['attachments'] as Record<string, unknown>[]) : []
-  for (const att of attsRaw) {
-    if (!att || typeof att !== 'object') continue
-    const path = String(att['path'] ?? att['name'] ?? '')
-    const s3Key = typeof att['s3Key'] === 'string' ? att['s3Key'] : typeof att['s3_key'] === 'string' ? att['s3_key'] : undefined
-    if (!path && !s3Key) continue
-    artifacts.push({
-      name: String(att['name'] ?? path.split('/').pop() ?? 'file'),
-      path: path || s3Key!,
-      s3Key,
-      downloadUrl: typeof att['downloadUrl'] === 'string' ? att['downloadUrl'] : typeof att['previewUrl'] === 'string' ? att['previewUrl'] : undefined,
-      mimeType: typeof att['mediaType'] === 'string' ? att['mediaType'] : typeof att['media_type'] === 'string' ? att['media_type'] : undefined,
-      sizeBytes: typeof att['size'] === 'number' ? att['size'] : undefined
-    })
-  }
+  // Message-level attachments, imageStack, images, videos, files, artifacts, presentation media
+  artifacts = mergeHarkArtifacts(artifacts, extractHarkArtifactsFromRaw(raw)) ?? artifacts
 
   const aawRaw = Array.isArray(raw['agentActivityWindow']) ? (raw['agentActivityWindow'] as Record<string, unknown>[]) : []
   for (const p of aawRaw) {
@@ -1158,31 +1565,106 @@ function normalizeSyncMessage(id: string, raw: Record<string, unknown>): HarkCha
   }
 }
 
-export function isHarkReplyDone(msg: HarkChatMessage): boolean {
-  if (msg.isStreaming === true) {
-    if (msg.jobStatus && /^(completed|cancelled|failed|interrupted|cost_capped)$/i.test(msg.jobStatus)) {
-      return true
-    }
-    return false
-  }
-  const hasPayload =
+type HarkReplyOutcome = 'completed' | 'cancelled' | 'failed' | 'timed-out'
+
+function harkJobOutcome(status: unknown): Exclude<HarkReplyOutcome, 'timed-out'> | undefined {
+  if (typeof status !== 'string') return undefined
+  if (/^(completed|succeeded)$/i.test(status)) return 'completed'
+  if (/^(cancelled|canceled|interrupted)$/i.test(status)) return 'cancelled'
+  if (/^(failed|error|errored|cost_capped)$/i.test(status)) return 'failed'
+  return undefined
+}
+
+function harkReplyOutcome(msg: HarkChatMessage): ReturnType<typeof harkJobOutcome> {
+  if (msg.jobStatus) return harkJobOutcome(msg.jobStatus)
+  if (msg.isStreaming === true) return undefined
+  if (msg.error) return 'failed'
+  if (
     Boolean(msg.content.trim()) ||
-    Boolean(msg.actions && msg.actions.length > 0) ||
-    Boolean(msg.artifacts && msg.artifacts.length > 0) ||
-    Boolean(msg.error) ||
+    Boolean(msg.actions?.length) ||
+    Boolean(msg.artifacts?.length) ||
     Boolean(
-      msg.toolCalls &&
-        msg.toolCalls.length > 0 &&
-        msg.toolCalls.every((tc) => !/^(running|pending|active|started|waiting_for_input|awaiting_input)$/i.test(tc.status))
+      msg.toolCalls?.length &&
+      msg.toolCalls.every((tc) => !/^(running|pending|active|started|waiting_for_input|awaiting_input)$/i.test(tc.status))
     )
-  return hasPayload
+  ) return 'completed'
+  return undefined
+}
+
+const HARK_STREAM_IDLE_MS = 15_000
+
+export async function readHarkStream(
+  ses: Session, conversationId: string, manager: string, dial: string, signal: AbortSignal,
+  onFrame: (data: string) => void,
+  idleMs = HARK_STREAM_IDLE_MS,
+  keepAliveOnHeartbeat = false
+): Promise<void> {
+  const idle = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const resetIdle = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => idle.abort(), idleMs)
+  }
+  const streamSignal = AbortSignal.any([signal, idle.signal])
+  const url = new URL(HARK_API_BASE + '/sync/conversation')
+  url.search = new URLSearchParams({ conversationId, manager, dial, v: '2', mode: 'in_tab', ids: '1', beat: '5' }).toString()
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  const cancel = () => { void reader?.cancel().catch(() => undefined) }
+  streamSignal.addEventListener('abort', cancel, { once: true })
+  resetIdle()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventType = 'message'
+  let lines: string[] = []
+  try {
+    streamSignal.throwIfAborted()
+    const response = await ses.fetch(url.toString(), { credentials: 'include', signal: streamSignal, headers: harkClientHeaders({
+      Accept: 'text/event-stream', 'Cache-Control': 'no-cache'
+    }) })
+    reader = response.body?.getReader()
+    if (!response.ok || !reader || !response.headers.get('content-type')?.includes('text/event-stream')) {
+      throw new Error('Hark project stream unavailable')
+    }
+    while (!streamSignal.aborted) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (keepAliveOnHeartbeat) resetIdle()
+      buffer += decoder.decode(value, { stream: true })
+      let newline: number
+      while (!streamSignal.aborted && (newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline).replace(/\r$/, '')
+        buffer = buffer.slice(newline + 1)
+        if (!line) {
+          if (eventType === 'message' && lines.length) {
+            resetIdle()
+            onFrame(lines.join('\n'))
+          }
+          eventType = 'message'
+          lines = []
+        } else if (line.startsWith('event:')) eventType = line.slice(6).trim()
+        else if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+      }
+    }
+    streamSignal.throwIfAborted()
+  } finally {
+    clearTimeout(timer)
+    streamSignal.removeEventListener('abort', cancel)
+    await reader?.cancel().catch(() => undefined)
+    reader?.releaseLock()
+  }
 }
 
 const activeHarkWatches = new HarkWatchRegistry()
 
-/** Stop every reply watch of the account (stop-tool, pause, sign-out). */
-export function cancelHarkWatch(accountId: string): void {
-  activeHarkWatches.cancelAll(accountId)
+export function registerHarkViewStop(accountId: string, stop: () => void): () => void {
+  const token = activeHarkWatches.add(accountId, stop)
+  return () => activeHarkWatches.remove(accountId, token)
+}
+
+/** Stop reply watches on pause or sign-out. */
+export function cancelHarkWatch(accountId: string, conversationId?: string): void {
+  if (conversationId) activeHarkWatches.cancelConversation(accountId, conversationId)
+  else activeHarkWatches.cancelAll(accountId)
 }
 
 /**
@@ -1196,31 +1678,30 @@ export async function watchHarkConversationSync(
     responseMessageId?: string
     afterMessageIds?: Set<string>
     timeoutMs?: number
-    onUpdate?: (msg: HarkChatMessage, state: HarkConversationSyncState) => void
+    idleTimeoutMs?: number
+    signal?: AbortSignal
+    onUpdate?: (msg: HarkChatMessage, state: HarkConversationSyncState, done: boolean) => void
   } = {}
-): Promise<{ reply: HarkChatMessage | null; messages: HarkChatMessage[] }> {
-  const ses = await preparedSessionForAccount(accountId)
+): Promise<{ outcome: HarkReplyOutcome; reply: HarkChatMessage | null; error?: string }> {
   const managerId = randomUUID()
-  const timeoutMs = opts.timeoutMs ?? 90_000
-  const deadline = Date.now() + timeoutMs
+  const timeout = new AbortController()
+  const timer = setTimeout(() => timeout.abort(), opts.timeoutMs ?? 90_000)
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  const signal = AbortSignal.any([ac.signal, timeout.signal, ...(opts.signal ? [opts.signal] : [])])
   const syncState = new HarkConversationSyncState()
   const afterIds = opts.afterMessageIds ?? new Set<string>()
-  let lastReply: HarkChatMessage | null = null
-  let finished = false
+  let targetId = opts.responseMessageId
+  let lastText = ''
+  let usingPoll = false
+  const result: { outcome?: HarkReplyOutcome; reply: HarkChatMessage | null; error?: string } = { reply: null }
 
-  // Do not cancel an earlier send's watch: that cut its reply short.
-  const abortWatch = () => {
-    finished = true
-    ac.abort()
-  }
-  const watchToken = activeHarkWatches.add(accountId, abortWatch, opts.responseMessageId)
+  const watchToken = activeHarkWatches.add(accountId, () => ac.abort(), targetId, conversationId)
 
   const hasPayloadOrActivity = (m?: HarkChatMessage): m is HarkChatMessage =>
     Boolean(
       m &&
-        (m.content.trim() ||
+        (m.jobStatus ||
+          m.content.trim() ||
           m.isStreaming ||
           m.thought ||
           m.narration ||
@@ -1230,188 +1711,111 @@ export async function watchHarkConversationSync(
           m.error)
     )
 
-  const checkState = (): boolean => {
-    if (finished) return true
-    const all = syncState.orderedMessages()
-    const target = opts.responseMessageId ? syncState.messages.get(opts.responseMessageId) : undefined
-    const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
-    const candidate =
-      (hasPayloadOrActivity(target) ? target : undefined) ??
-      [...all]
-        .reverse()
-        .find(
-          (m) =>
-            /assistant|bot|hark/i.test(m.role) &&
-            !afterIds.has(m.id) &&
-            !claimed.has(m.id) &&
-            hasPayloadOrActivity(m)
-        )
-
-    if (candidate) {
-      lastReply = candidate
-      opts.onUpdate?.(candidate, syncState)
-      if (isHarkReplyDone(candidate)) {
-        finished = true
-        ac.abort()
-        return true
+  const onFrame = (frame: string): void => {
+    if (signal.aborted || !syncState.applyFrame(frame)) return
+    if (targetId === undefined) {
+      const claimed = activeHarkWatches.claimedByOthers(accountId, watchToken)
+      const id = syncState.order.findLast((id) => {
+        const message = syncState.messages.get(id)
+        return !afterIds.has(id) && !claimed.has(id) && hasPayloadOrActivity(message) &&
+          /^(assistant|bot|hark)$/i.test(message.role)
+      })
+      if (id) {
+        targetId = id
+        activeHarkWatches.claim(accountId, watchToken, id)
       }
+    }
+    const candidate = targetId === undefined ? undefined : syncState.messages.get(targetId)
+    if (hasPayloadOrActivity(candidate) && /^(assistant|bot|hark)$/i.test(candidate.role)) {
+      const outcome = harkReplyOutcome(candidate)
+      if (outcome) {
+        result.outcome = outcome
+        if (outcome === 'completed') {
+          result.reply = candidate
+          opts.onUpdate?.(candidate, syncState, true)
+        } else {
+          result.error = candidate.error ?? candidate.jobStatus
+        }
+        ac.abort()
+        return
+      }
+      // A first poll snapshot can lag behind the last SSE patch.
+      if (usingPoll && candidate.content.length < lastText.length && lastText.startsWith(candidate.content)) {
+        opts.onUpdate?.({ ...candidate, content: lastText }, syncState, false)
+        return
+      }
+      lastText = candidate.content
+      opts.onUpdate?.(candidate, syncState, false)
     } else if (syncState.narration || syncState.activeActivity) {
-      const dummyId = opts.responseMessageId || 'hark_thinking'
       opts.onUpdate?.(
-        {
-          id: dummyId,
-          role: 'assistant',
-          content: '',
-          isStreaming: true
-        },
-        syncState
+        { id: targetId ?? 'hark_thinking', role: 'assistant', content: '', isStreaming: true },
+        syncState,
+        false
       )
     }
-    return false
   }
 
-  const runPollLoop = async (): Promise<void> => {
+  const runPollLoop = async (ses: Session): Promise<void> => {
     let cursor: string | undefined
     let floor: string | undefined
     let first = true
     const pollMgr = randomUUID()
-    while (Date.now() < deadline && !ac.signal.aborted && !finished) {
+    while (!signal.aborted) {
       try {
-        const pollRes = (await harkFetch(ses, '/sync/poll', {
-          method: 'GET',
-          query: {
-            conversationId,
-            v: '2',
-            manager: pollMgr,
-            mode: 'in_tab',
-            dial: 'initial',
-            ...(first ? { first: '1' } : {}),
-            ...(cursor ? { cursor } : {}),
-            ...(floor ? { floor } : {})
-          },
-          signal: ac.signal
-        })) as { frames?: string[]; cursor?: string; floor?: string } | null
+        const pollRes = await pollHarkConversation(ses, conversationId, pollMgr, { first, cursor, floor, signal })
         if (pollRes && Array.isArray(pollRes.frames)) {
           first = false
           if (pollRes.cursor) cursor = pollRes.cursor
           if (pollRes.floor) floor = pollRes.floor
           for (const frame of pollRes.frames) {
-            if (syncState.applyFrame(frame) && checkState()) {
-              return
-            }
+            onFrame(frame)
+            if (signal.aborted) return
           }
         }
       } catch {
         /* ignore transient poll error */
       }
-      if (finished || ac.signal.aborted) return
-      await new Promise((r) => setTimeout(r, 1200))
-    }
-  }
-
-  const runSseStream = async (): Promise<void> => {
-    let dialMode = 'initial'
-    while (Date.now() < deadline && !ac.signal.aborted && !finished) {
-      try {
-        const sseUrl = new URL(`${HARK_API_BASE}/sync/conversation`)
-        sseUrl.searchParams.set('conversationId', conversationId)
-        sseUrl.searchParams.set('v', '2')
-        sseUrl.searchParams.set('manager', managerId)
-        sseUrl.searchParams.set('mode', 'in_tab')
-        sseUrl.searchParams.set('ids', '1')
-        sseUrl.searchParams.set('beat', '5')
-        sseUrl.searchParams.set('dial', dialMode)
-        dialMode = 'reconnect'
-
-        const res = await ses.fetch(sseUrl.toString(), {
-          method: 'GET',
-          headers: harkClientHeaders({
-            Accept: 'text/event-stream',
-            'Cache-Control': 'no-cache'
-          }),
-          signal: ac.signal
-        })
-
-        if (res.ok && res.body && res.headers.get('content-type')?.includes('text/event-stream')) {
-          const reader = res.body.getReader()
-          const decoder = new TextDecoder()
-          let buf = ''
-          let dataLines: string[] = []
-          let eventType = 'message'
-
-          try {
-            while (Date.now() < deadline && !ac.signal.aborted && !finished) {
-              const { done, value } = await reader.read()
-              if (done) break
-              buf += decoder.decode(value, { stream: true })
-              let nl: number
-              while ((nl = buf.indexOf('\n')) >= 0) {
-                const line = buf.slice(0, nl).replace(/\r$/, '')
-                buf = buf.slice(nl + 1)
-                if (line === '') {
-                  if (dataLines.length > 0) {
-                    const payload = dataLines.join('\n')
-                    dataLines = []
-                    if (eventType === 'message' && syncState.applyFrame(payload)) {
-                      if (checkState()) {
-                        return
-                      }
-                    }
-                    eventType = 'message'
-                  }
-                } else if (line.startsWith('event:')) {
-                  eventType = line.slice(6).trim()
-                } else if (line.startsWith('data:')) {
-                  dataLines.push(line.slice(5).trimStart())
-                }
-              }
-            }
-          } finally {
-            try {
-              reader.releaseLock()
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      } catch {
-        /* aborted or transient disconnect — retry below if still active */
-      }
-      if (finished || ac.signal.aborted) return
-      await new Promise((r) => setTimeout(r, 1200))
+      if (!signal.aborted) await delay(1200, undefined, { signal })
     }
   }
 
   try {
-    await Promise.race([runSseStream(), runPollLoop()])
+    signal.throwIfAborted()
+    const ses = await preparedSessionForAccount(accountId)
+    try {
+      await readHarkStream(ses, conversationId, managerId, 'initial', signal, onFrame, opts.idleTimeoutMs)
+    } catch {
+      // The SSE reader is closed before the poller can take over the reducer.
+    }
+    if (!signal.aborted) {
+      usingPoll = true
+      await runPollLoop(ses)
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error
   } finally {
-    finished = true
-    ac.abort()
     clearTimeout(timer)
-    const done = lastReply as HarkChatMessage | null
-    if (done?.id) activeHarkWatches.markTaken(accountId, done.id)
+    ac.abort()
+    if (result.reply) activeHarkWatches.markTaken(accountId, result.reply.id)
     activeHarkWatches.remove(accountId, watchToken)
   }
 
-  return { reply: lastReply, messages: syncState.orderedMessages() }
+  return { ...result, outcome: result.outcome ?? (timeout.signal.aborted ? 'timed-out' : 'cancelled') }
 }
 
-export function conversationIdFromPayload(payload: unknown): string | undefined {
+export function conversationIdFromPayload(payload: unknown, allowMain = true): string | undefined {
   if (!payload || typeof payload !== 'object') return undefined
   const root = payload as Record<string, unknown>
-  for (const key of ['id', 'conversationId', 'conversation_id'] as const) {
-    const v = root[key]
-    if (typeof v === 'string' && v) return v
-  }
   const conv = root['conversation']
-  if (conv && typeof conv === 'object') {
-    const id = (conv as { id?: unknown }).id
-    if (typeof id === 'string' && id) return id
+  if (!allowMain && (Object.hasOwn(root, 'conversationId') || Object.hasOwn(root, 'conversation_id') || Object.hasOwn(root, 'conversation'))) {
+    return harkProjectId(root['conversationId'] ?? root['conversation_id'] ?? (conv as { id?: unknown } | undefined)?.id)
   }
+  const projectId = harkProjectId(root['conversationId']) ?? harkProjectId(root['conversation_id']) ??
+    harkProjectId((conv as { id?: unknown } | undefined)?.id) ?? harkProjectId(root['id'])
+  if (projectId) return projectId
   const main = root['main']
-  if (main && typeof main === 'object') {
-    const id = (main as { id?: unknown }).id
-    if (typeof id === 'string' && id) return id
+  if (allowMain && main && typeof main === 'object') {
+    return harkProjectId((main as { id?: unknown }).id)
   }
   return undefined
 }
@@ -1429,21 +1833,8 @@ export function extractMessages(payload: unknown): HarkChatMessage[] {
   const out: HarkChatMessage[] = []
   for (const item of list) {
     const raw = (item ?? {}) as Record<string, unknown>
-    const content =
-      (typeof raw['content'] === 'string' && raw['content']) ||
-      (typeof raw['text'] === 'string' && raw['text']) ||
-      (typeof raw['message'] === 'string' && raw['message']) ||
-      ''
-    out.push({
-      id: String(raw['id'] ?? raw['messageId'] ?? raw['message_id'] ?? `${out.length}`),
-      role: String(raw['role'] ?? raw['author'] ?? ''),
-      content,
-      isStreaming: typeof raw['isStreaming'] === 'boolean' ? raw['isStreaming'] : undefined,
-      createdAt: (raw['timestamp'] ?? raw['createdAt'] ?? raw['created_at'] ?? raw['createdAtMs'] ?? null) as
-        | string
-        | number
-        | null
-    })
+    const id = String(raw['id'] ?? raw['messageId'] ?? raw['message_id'] ?? `${out.length}`)
+    out.push(normalizeSyncMessage(id, raw))
   }
   return out
 }

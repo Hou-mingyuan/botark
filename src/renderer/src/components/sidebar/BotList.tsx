@@ -1,11 +1,14 @@
-import { useState, type KeyboardEvent } from 'react'
-import { ChevronRight, FolderPlus, MoreHorizontal, Pencil, Settings2, Trash2 } from 'lucide-react'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { memo, useMemo, useState, type KeyboardEvent } from 'react'
+import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
+import { ArkProjectStackSvg } from '@/components/ui/ArkGlyphs'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
-import type { BotGroup } from '@/types'
+import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
+import type { Bot, BotGroup } from '@/types'
 import { BotListItem } from './BotListItem'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
 import { t } from '@/lib/i18n'
@@ -115,30 +118,40 @@ function SectionHeader({
   )
 }
 
+const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collapsed' | 'pinned' | 'expanded' }) {
+  const status = useBotStore((s) => getBotStatus(bot, s.accounts))
+  const typing = useBotStore((s) => s.typing[bot.id] === true)
+  const activity = useBotStore((s) => s.activity[bot.activeAccountId])
+  const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
+    ? lastMessage(s.messages[bot.id]) : undefined)
+  const selected = useBotStore((s) => s.selectedBotId === bot.id)
+  const selectBot = useBotStore((s) => s.selectBot)
+  return (
+    <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
+      activity={activity} selected={selected} onSelect={selectBot} />
+  )
+})
+
 export function BotList() {
+  useDesktopLocale()
   const groups = useBotStore((s) => s.groups)
   const bots = useBotStore((s) => s.bots)
-  const accounts = useBotStore((s) => s.accounts)
-  const messages = useBotStore((s) => s.messages)
-  const typing = useBotStore((s) => s.typing)
-  const activity = useBotStore((s) => s.activity)
   const collapsed = useBotStore((s) => s.collapsedGroups)
   const sidebarCollapsed = useBotStore((s) => s.sidebarCollapsed)
-  const selectedBotId = useBotStore((s) => s.selectedBotId)
-  const selectBot = useBotStore((s) => s.selectBot)
   const toggleGroup = useBotStore((s) => s.toggleGroup)
   const addGroup = useBotStore((s) => s.addGroup)
   const reorderBot = useBotStore((s) => s.reorderBot)
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
-  const pinnedBots = bots.filter((b) => b.pinned)
+  const [memberOver, setMemberOver] = useState(false)
+  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
   const [configureOpen, setConfigureOpen] = useState(false)
 
   // Always-on Grok-like section chrome — include empty sections so New section is visible.
-  const sections = groups.map((group) => ({
+  const sections = useMemo(() => groups.map((group) => ({
     group,
     bots: bots.filter((b) => b.groupId === group.id && !b.pinned)
-  }))
+  })), [bots, groups])
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
@@ -146,17 +159,7 @@ export function BotList() {
       <div className="flex h-full min-h-0 w-full flex-col items-center overflow-y-auto" onKeyDown={moveBetweenRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
           {pinnedBots.map((bot) => (
-            <BotListItem
-              key={bot.id}
-              bot={bot}
-              layout="collapsed"
-              status={getBotStatus(bot, accounts)}
-              last={lastMessage(messages[bot.id])}
-              typing={typing[bot.id] === true}
-              activity={activity[bot.activeAccountId]}
-              selected={bot.id === selectedBotId}
-              onSelect={selectBot}
-            />
+            <BotRow key={bot.id} bot={bot} layout="collapsed" />
           ))}
           {pinnedBots.length > 0 && sections.some((s) => s.bots.length > 0) && (
             <div className="my-1 h-px w-6 rounded-full bg-ink/10" aria-hidden />
@@ -169,17 +172,7 @@ export function BotList() {
                   <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
                 )}
                 {s.bots.map((bot) => (
-                  <BotListItem
-                    key={bot.id}
-                    bot={bot}
-                    layout="collapsed"
-                    status={getBotStatus(bot, accounts)}
-                    last={lastMessage(messages[bot.id])}
-                    typing={typing[bot.id] === true}
-                    activity={activity[bot.activeAccountId]}
-                    selected={bot.id === selectedBotId}
-                    onSelect={selectBot}
-                  />
+                  <BotRow key={bot.id} bot={bot} layout="collapsed" />
                 ))}
               </div>
             ))}
@@ -189,7 +182,30 @@ export function BotList() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className={cn(
+        'relative flex h-full min-h-0 flex-col rounded-xl transition-colors',
+        memberOver && 'bg-status-error/[0.06] ring-1 ring-status-error/40'
+      )}
+      onDragOver={(e) => {
+        if (!isRoomMemberDrag(e.dataTransfer.types)) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+        if (!memberOver) setMemberOver(true)
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setMemberOver(false)
+      }}
+      onDrop={(e) => {
+        if (!isRoomMemberDrag(e.dataTransfer.types)) return
+        e.preventDefault()
+        setMemberOver(false)
+        showRoomDndNotice(applyDropOutOfRoom(e.dataTransfer))
+      }}
+    >
+      {memberOver && (
+        <div className="pointer-events-none absolute inset-x-2 top-1 z-10 rounded-lg bg-status-error/90 px-2 py-1 text-center text-[11.5px] font-medium text-white shadow">{desktopCopy("松开即可将该 Bot 移出群聊", "Drop here to remove this bot from the group chat")}</div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto" onKeyDown={moveBetweenRows}>
         <div className="flex flex-col gap-2.5 px-0 pt-0.5">
           {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
@@ -206,17 +222,17 @@ export function BotList() {
                 )}
               >
                 {pinnedBots.map((bot) => (
-                  <BotListItem
+                  <div
                     key={bot.id}
-                    bot={bot}
-                    layout="pinned"
-                    status={getBotStatus(bot, accounts)}
-                    last={lastMessage(messages[bot.id])}
-                    typing={typing[bot.id] === true}
-                    activity={activity[bot.activeAccountId]}
-                    selected={bot.id === selectedBotId}
-                    onSelect={selectBot}
-                  />
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = 'copy'
+                      e.dataTransfer.setData('text/plain', bot.id)
+                      e.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
+                    }}
+                  >
+                    <BotRow bot={bot} layout="pinned" />
+                  </div>
                 ))}
               </div>
             </section>
@@ -252,8 +268,9 @@ export function BotList() {
                         draggable
                         onDragStart={(e) => {
                           setDragId(bot.id)
-                          e.dataTransfer.effectAllowed = 'move'
+                          e.dataTransfer.effectAllowed = 'copyMove'
                           e.dataTransfer.setData('text/plain', bot.id)
+                          e.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
                         }}
                         onDragEnd={() => {
                           setDragId(null)
@@ -278,16 +295,7 @@ export function BotList() {
                             'before:absolute before:inset-x-2 before:-top-px before:h-0.5 before:rounded-full before:bg-accent-500'
                         )}
                       >
-                        <BotListItem
-                          bot={bot}
-                          layout="expanded"
-                          status={getBotStatus(bot, accounts)}
-                          last={lastMessage(messages[bot.id])}
-                          typing={typing[bot.id] === true}
-                          activity={activity[bot.activeAccountId]}
-                          selected={bot.id === selectedBotId}
-                          onSelect={selectBot}
-                        />
+                        <BotRow bot={bot} layout="expanded" />
                       </li>
                     ))}
                   </ul>
@@ -298,22 +306,23 @@ export function BotList() {
         </div>
       </div>
 
-      <div className="mt-auto flex shrink-0 flex-col gap-0.5 border-t border-ink/[0.06] px-1 pt-2 pb-1">
+      <div className="mt-auto flex shrink-0 items-center justify-between gap-1 border-t border-ink/[0.05] px-1 pt-1.5 pb-0.5">
         <button
           type="button"
           onClick={() => addGroup()}
-          className="press flex h-7 w-full items-center gap-2 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          className="press inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
         >
-          <FolderPlus className="size-3.5" aria-hidden />
+          <Plus className="size-3.5" aria-hidden />
           {t('New section')}
         </button>
         <button
           type="button"
           onClick={() => setConfigureOpen(true)}
-          className="press flex h-7 w-full items-center gap-2 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          title={t('Configure sections')}
+          aria-label={t('Configure sections')}
+          className="press-icon grid size-7 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
         >
-          <Settings2 className="size-3.5" aria-hidden />
-          {t('Configure sections')}
+          <ArkProjectStackSvg className="size-3.5" />
         </button>
       </div>
 

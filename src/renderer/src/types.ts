@@ -50,6 +50,7 @@ export interface Bot {
   activeAccountId: string
   /** Active Muse thread / session id (`session_id`). */
   activeSessionId?: string
+  hermesSessionKey?: string
   /** Grok Bot agent UUID to talk to (optional; defaults to first agent). */
   selectedAgentId?: string
   memory: MemoryItem[]
@@ -83,6 +84,7 @@ export interface ChatMediaPart {
 }
 
 export type ChatRichWidget =
+  | import('@shared/gemini').GeminiSearchWidget
   | {
       kind: 'shopping_results' | 'shopping_results_v2'
       widgetId: string
@@ -177,6 +179,18 @@ export type ChatRichWidget =
         options?: Array<{ id: string; label: string }>
       }>
       submitted?: boolean
+    }
+  | {
+      kind: 'session_card'
+      widgetId: string
+      cardType: 'browser' | 'computer' | 'vault'
+      title: string
+      subtitle?: string
+      status?: string
+      url?: string
+      taskId?: string
+      previewSha256?: string
+      actionLabel?: string
     }
 
 export interface ChatOptionWidget {

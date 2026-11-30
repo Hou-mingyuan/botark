@@ -1,6 +1,6 @@
 import type { HermesApprovalView, MuseMediaPartView, MuseToolCallView } from './ipc'
 
-export type MobilePlatformId = 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity'
+export type MobilePlatformId = 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot'
 export type MobileConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
 
 export const MOBILE_SYNC_CHANNELS = {
@@ -14,7 +14,9 @@ export const MOBILE_SYNC_CHANNELS = {
   pushSnapshot: 'bothub:mobile-sync:push-snapshot',
   pushEvent: 'bothub:mobile-sync:push-event',
   stateChanged: 'bothub:mobile-sync:state-changed',
-  command: 'bothub:mobile-sync:command'
+  command: 'bothub:mobile-sync:command',
+  sendCommand: 'bothub:mobile-sync:send-command',
+  sendCommandResult: 'bothub:mobile-sync:send-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -72,6 +74,12 @@ export interface MobileWorkspaceSnapshot {
   approvals: Record<string, HermesApprovalView[]>
 }
 
+// Optional metadata used only on the existing desktop snapshot IPC channel.
+export interface MobileWorkspaceSnapshotUpdate extends MobileWorkspaceSnapshot {
+  snapshotRequestId?: string
+  publishSnapshot?: boolean
+}
+
 export interface DirectHermesCredential {
   accountId: string
   botId?: string
@@ -102,6 +110,7 @@ export interface MobileSyncStateView {
   pairExpiresAtMs: number | null
   includeDirectCredentials: boolean
   devices: PairedMobileDeviceView[]
+  snapshotRequestId?: string
   error?: string
 }
 
@@ -141,13 +150,25 @@ export type MobileBridgeLiveEvent =
       pending: HermesApprovalView[]
     }
 
+export interface MobileOutboundAttachment {
+  name: string
+  mimeType: string
+  dataUrl: string
+  size?: number
+}
+
+export interface MobileSendCommand {
+  botId: string
+  text: string
+  clientMessageId: string
+  attachments?: MobileOutboundAttachment[]
+}
+
+export type MobileSendResult =
+  | { ok: true; messageId: string }
+  | { ok: false; status: 400 | 404 | 409 | 503; message: string }
+
 export type MobileRelayCommand =
-  | {
-      kind: 'sendMessage'
-      botId: string
-      text: string
-      clientMessageId?: string
-    }
   | {
       kind: 'stopGeneration'
       botId: string

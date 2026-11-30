@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ANTIGRAVITY_COOKIE_ORIGINS,
   ANTIGRAVITY_ORIGIN,
+  antigravityAuthUserFromUrl,
   buildSapisidAuthHeader,
   buildSendUserCascadeMessageReq,
   buildStartCascadeReq,
@@ -10,14 +12,43 @@ import {
   CORTEX_STEP_TYPE,
   extractTranscriptFromSteps,
   extractTurnProgress,
+  findAntigravityTurn,
   isAllowedAntigravityUrl,
   JspbStreamBodyParser,
   mergeTrajectorySteps,
   parseAgentStateUpdate,
   parseAvailableModels,
   parseConversationsList,
-  parseUserProfile
+  parseUserProfile,
+  type AntigravityParsedStep
 } from './antigravityProtocol'
+import { ANTIGRAVITY_AUTH_USER_HOST } from './antigravityClient'
+
+const { fetchRpc, getUserAgent, setUserAgent, getCookies, savedAuthUsers } = vi.hoisted(() => ({
+  fetchRpc: vi.fn<(_url: string, _opts: RequestInit) => Promise<Response>>(),
+  getUserAgent: vi.fn(() => ''),
+  setUserAgent: vi.fn(),
+  getCookies: vi.fn(async (_filter: { url: string }) => [{ name: 'SAPISID', value: 'fixture-cookie' }]),
+  savedAuthUsers: new Map<string, { name: string; value: string }>()
+}))
+vi.mock('electron', () => ({
+  session: { fromPartition: (partition: string) => ({
+    fetch: fetchRpc,
+    getUserAgent, setUserAgent,
+    cookies: {
+      get: async (filter: { url: string }) => {
+        if (new URL(filter.url).hostname !== ANTIGRAVITY_AUTH_USER_HOST) return getCookies(filter)
+        const saved = savedAuthUsers.get(partition)
+        return saved ? [saved] : []
+      },
+      set: async (details: { name: string; value: string }) => {
+        savedAuthUsers.set(partition, { name: details.name, value: details.value })
+      }
+    }
+  }) }
+}))
+vi.mock('../muse/accountProxy', () => ({ applyProxyToPartition: async () => undefined }))
+vi.mock('../webContentsViewManager', () => ({ partitionForAccount: (id: string) => id }))
 
 describe('antigravityProtocol auth & URL helpers', () => {
   it('computes SAPISIDHASH, SAPISID1PHASH, and SAPISID3PHASH headers deterministically', () => {
@@ -61,6 +92,24 @@ describe('antigravityProtocol auth & URL helpers', () => {
     expect(cleaned).not.toContain('Electron/')
     expect(cleaned).not.toContain('BotArk/')
     expect(cleaned).toContain('Chrome/136.0.0.0')
+  })
+
+  it.each([
+    ['win32', 'Windows NT 10.0; Win64; x64'],
+    ['darwin', 'Macintosh; Intel Mac OS X 10_15_7'],
+    ['linux', 'X11; Linux x86_64']
+  ] as const)('uses desktop Chrome on %s when Firefox compatibility is active', (platform, os) => {
+    const ua = cleanAntigravityChromeUserAgent('Mozilla/5.0 Gecko/20100101 Firefox/140.0', '147.0.0.0', platform)
+    expect(ua).toContain(`(${os})`)
+    expect(ua).toContain('Chrome/147.0.0.0')
+    expect(ua).not.toContain('Firefox')
+  })
+
+  it('reads numeric Google account indices only on Antigravity URLs', () => {
+    expect(antigravityAuthUserFromUrl(`${ANTIGRAVITY_ORIGIN}/?authuser=2`)).toBe('2')
+    expect(antigravityAuthUserFromUrl(`${ANTIGRAVITY_ORIGIN}/u/1/`)).toBe('1')
+    expect(antigravityAuthUserFromUrl(`${ANTIGRAVITY_ORIGIN}/?authuser=test@example.com`)).toBeUndefined()
+    expect(antigravityAuthUserFromUrl('https://example.com/?authuser=2')).toBeUndefined()
   })
 })
 
@@ -139,6 +188,17 @@ describe('antigravityProtocol JSPB builders & parsers', () => {
     })
   })
 
+  it('requires a recognizable user profile when the email is absent', () => {
+    expect(parseUserProfile([null, ['pro', 'Google AI Pro']])).toEqual({
+      email: undefined,
+      planId: 'pro',
+      planDisplayName: 'Google AI Pro'
+    })
+    expect(parseUserProfile(['', []])).toBeNull()
+    expect(parseUserProfile([0, 'OK'])).toBeNull()
+    expect(parseUserProfile({})).toBeNull()
+  })
+
   it('merges trajectory steps and extracts transcript & live turn progress', () => {
     const userStep: unknown[] = []
     userStep[0] = CORTEX_STEP_TYPE.USER_INPUT
@@ -179,6 +239,24 @@ describe('antigravityProtocol JSPB builders & parsers', () => {
     expect(progress.text).toBe('All tests passed!')
     expect(progress.tools).toHaveLength(1)
   })
+
+  it('extracts a reply only between its matching user step and the next user step', () => {
+    const step = (index: number, type: number, data: Partial<AntigravityParsedStep>): AntigravityParsedStep => ({
+      index, type, status: CORTEX_STEP_STATUS.DONE, createdAtMs: 0, ...data
+    })
+    const steps = new Map([
+      step(1, CORTEX_STEP_TYPE.USER_INPUT, { userText: 'same prompt', clientMessageId: 'old' }),
+      step(2, CORTEX_STEP_TYPE.PLANNER_RESPONSE, { assistantText: 'old response' }),
+      step(5, CORTEX_STEP_TYPE.USER_INPUT, { userText: 'same prompt', clientMessageId: 'current' }),
+      step(6, CORTEX_STEP_TYPE.PLANNER_RESPONSE, { assistantText: 'current response' }),
+      step(9, CORTEX_STEP_TYPE.USER_INPUT, { clientMessageId: 'later' }),
+      step(10, CORTEX_STEP_TYPE.PLANNER_RESPONSE, { assistantText: 'later response' })
+    ].map((value) => [value.index, value]))
+    expect(findAntigravityTurn(steps, 'unknown')).toBeUndefined()
+    const turn = findAntigravityTurn(steps, 'current')!
+    expect(turn).toEqual({ userStepIndex: 5, nextUserStepIndex: 9 })
+    expect(extractTurnProgress(steps, turn.userStepIndex, turn.nextUserStepIndex).text).toBe('current response')
+  })
 })
 
 describe('JspbStreamBodyParser', () => {
@@ -192,5 +270,132 @@ describe('JspbStreamBodyParser', () => {
     expect(e2).toHaveLength(2)
     expect(e2[0]).toEqual({ kind: 'message', payload: [['conv-1', 'done'], 'tok2'] })
     expect(e2[1]).toEqual({ kind: 'status', code: 0, message: 'OK' })
+    expect(() => parser.finish()).not.toThrow()
+  })
+
+  it('preserves a terminal gRPC error after a message in the same chunk', () => {
+    const parser = new JspbStreamBodyParser()
+    expect(parser.push('[[["last update"]],[7,"Permission denied"]]')).toEqual([
+      { kind: 'message', payload: ['last update'] },
+      { kind: 'status', code: 7, message: 'Permission denied' }
+    ])
+    parser.finish()
+  })
+
+  it('rejects truncated and oversized unfinished frames', () => {
+    const truncated = new JspbStreamBodyParser()
+    truncated.push('[[["abc')
+    expect(() => truncated.finish()).toThrow('Truncated')
+
+    const missingWrapper = new JspbStreamBodyParser()
+    missingWrapper.push('[[["abc"]],[0,"OK"]')
+    expect(() => missingWrapper.finish()).toThrow('Truncated')
+
+    const oversized = new JspbStreamBodyParser(16)
+    oversized.push('[[["partial')
+    expect(() => oversized.push(' frame spilling over the limit')).toThrow('size limit')
+  })
+})
+
+describe('Antigravity session probing', () => {
+  afterEach(() => {
+    fetchRpc.mockReset()
+    getUserAgent.mockReset()
+    setUserAgent.mockReset()
+    getCookies.mockReset()
+    savedAuthUsers.clear()
+  })
+
+  it.each(ANTIGRAVITY_COOKIE_ORIGINS)('reads auth cookies scoped to %s without changing the session User-Agent', async (origin) => {
+    const { probeAntigravitySession } = await import('./antigravityClient')
+    getUserAgent.mockReturnValue('Mozilla/5.0 Gecko/20100101 Firefox/140.0')
+    getCookies.mockImplementation(async (filter) =>
+      filter.url === origin ? [{ name: 'SAPISID', value: 'origin-only-cookie' }] : []
+    )
+    fetchRpc.mockResolvedValueOnce(Response.json(['test@example.com']))
+
+    await expect(probeAntigravitySession('scoped-cookies')).resolves.toMatchObject({ signedIn: true })
+
+    const headers = new Headers(fetchRpc.mock.lastCall?.[1].headers)
+    expect(headers.get('Authorization')).toMatch(/^SAPISIDHASH /)
+    expect(headers.get('User-Agent')).toContain('Chrome/')
+    expect(headers.get('User-Agent')).not.toContain('Firefox/')
+    expect(setUserAgent).not.toHaveBeenCalled()
+    expect(fetchRpc.mock.lastCall?.[1]).toMatchObject({ credentials: 'include', redirect: 'error' })
+  })
+
+  it('tries the second account after an unauthorized first account and uses the verified index for subsequent RPCs', async () => {
+    const { callAntigravityRpc, probeAntigravitySession } = await import('./antigravityClient')
+    fetchRpc
+      .mockResolvedValueOnce(Response.json([16, 'Unauthenticated'], { status: 401 }))
+      .mockResolvedValueOnce(Response.json([null, ['pro', 'Google AI Pro']]))
+      .mockResolvedValueOnce(Response.json([]))
+
+    await expect(probeAntigravitySession('multi-account')).resolves.toMatchObject({
+      signedIn: true, profile: { planId: 'pro' }
+    })
+    await callAntigravityRpc('multi-account', 'ListAvailableModels')
+    expect(fetchRpc.mock.calls.map(([, request]) => new Headers(request.headers).get('X-Goog-AuthUser'))).toEqual(['0', '1', '1'])
+  })
+
+  it('preserves an explicitly selected account even if another index might sign in', async () => {
+    const { probeAntigravitySession } = await import('./antigravityClient')
+    fetchRpc.mockResolvedValueOnce(Response.json([]))
+
+    await expect(probeAntigravitySession('explicit-account', '3')).resolves.toMatchObject({
+      signedIn: false, reason: 'unauthorized', message: expect.stringContaining('未返回可验证的用户资料')
+    })
+    expect(fetchRpc).toHaveBeenCalledOnce()
+    expect(new Headers(fetchRpc.mock.lastCall?.[1].headers).get('X-Goog-AuthUser')).toBe('3')
+  })
+})
+
+describe('Antigravity turn streaming', () => {
+  afterEach(() => {
+    fetchRpc.mockReset()
+    vi.unstubAllGlobals()
+  })
+
+  it.each([7, 0])('verifies the trailing gRPC status (%s) and releases the stream reader', async (status) => {
+    const { sendAndStreamAntigravityMessage } = await import('./antigravityClient')
+    const messageId = 'client-message-id'
+    const input: unknown[] = [CORTEX_STEP_TYPE.USER_INPUT]
+    const userInput: unknown[] = ['Same prompt']
+    userInput[18] = messageId
+    input[18] = userInput
+    const reply: unknown[] = [CORTEX_STEP_TYPE.PLANNER_RESPONSE]
+    reply[19] = ['Partial reply']
+    const update: unknown[] = ['cascade', 'trajectory', CASCADE_RUN_STATUS.IDLE]
+    update[6] = [[[0, 1], [input, reply], 2]]
+
+    const cancelReader = vi.fn()
+    const releaseReader = vi.fn()
+    const frames = [
+      new TextEncoder().encode(JSON.stringify([[[update]], [status, status ? 'Permission denied' : 'OK']]))
+    ]
+    fetchRpc.mockResolvedValueOnce(Response.json(['cascade']))
+    fetchRpc.mockResolvedValueOnce({
+      ok: true,
+      headers: new Headers(),
+      body: { getReader: () => ({
+        read: async () => {
+          const value = frames.shift()
+          return { done: !value, value }
+        },
+        cancel: async () => { cancelReader() },
+        releaseLock: releaseReader
+      }) }
+    } as unknown as Response)
+    const events = vi.fn<(_event: import('./antigravityProtocol').AntigravityTurnEvent) => void>()
+    expect(await sendAndStreamAntigravityMessage({
+      accountId: 'account', conversationId: 'bot', clientMessageId: messageId, text: 'Same prompt', onEvent: events
+    })).toEqual({ cascadeId: 'cascade', messageId })
+    await vi.waitFor(() => expect(events.mock.lastCall?.[0]).toMatchObject(status ? {
+      type: 'stream', messageId, done: true, text: '', error: { status: 403, message: 'Permission denied' }
+    } : { type: 'stream', messageId, done: true, text: 'Partial reply' }))
+    expect(events.mock.calls.every(([event]) => event.messageId === messageId)).toBe(true)
+    expect(cancelReader).toHaveBeenCalledOnce()
+    expect(releaseReader).toHaveBeenCalledOnce()
+    expect(fetchRpc).toHaveBeenCalledTimes(2)
   })
 })

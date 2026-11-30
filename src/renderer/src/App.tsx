@@ -1,26 +1,62 @@
-import { useEffect } from 'react'
-import { AddBotDialog } from '@/components/add-bot/AddBotDialog'
+import { desktopCopy } from '@/lib/desktopCopy'
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
+import { adapterRegistry } from '@adapters/registry'
 import { ChatArea } from '@/components/chat/ChatArea'
 import { AppShell } from '@/components/layout/AppShell'
-import { InfoPanel } from '@/components/info/InfoPanel'
-import { hasSeenOnboarding, OnboardingDialog } from '@/components/onboarding/OnboardingGuide'
-import { CommandPalette } from '@/components/palette/CommandPalette'
-import { SettingsView } from '@/components/settings/SettingsView'
+import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
 import { Sidebar } from '@/components/sidebar/Sidebar'
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { UpdateBanner } from '@/components/update/UpdateBanner'
-import { useGlobalShortcuts } from '@/lib/shortcuts'
+import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
+import { useRooms } from '@/rooms/roomStore'
+import { applySlackConnection } from '@/rooms/slackRooms'
 import { startAdapterBridge } from '@/services/adapterBridge'
 import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
 import { useBotStore } from '@/store/botStore'
 import { startPrefsSync, usePrefsStore } from '@/store/prefsStore'
-import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
+import { usePromptStore } from '@/store/promptStore'
+
+const PromptLibraryDialog = lazy(() => import('@/components/chat/PromptLibraryDialog').then(({ PromptLibraryDialog }) => ({ default: PromptLibraryDialog })))
+const SettingsView = lazy(() => import('@/components/settings/SettingsView').then(({ SettingsView }) => ({ default: SettingsView })))
+const RoomView = lazy(() => import('@/rooms/RoomView').then(({ RoomView }) => ({ default: RoomView })))
+const RoomInspectorPanel = lazy(() =>
+  import('@/rooms/RoomInspectorPanel').then(({ RoomInspectorPanel }) => ({ default: RoomInspectorPanel }))
+)
+const InfoPanel = lazy(() => import('@/components/info/InfoPanel').then(({ InfoPanel }) => ({ default: InfoPanel })))
+const AddBotDialog = lazy(() => import('@/components/add-bot/AddBotDialog').then(({ AddBotDialog }) => ({ default: AddBotDialog })))
+const OnboardingDialog = lazy(() =>
+  import('@/components/onboarding/OnboardingGuide').then(({ OnboardingDialog }) => ({ default: OnboardingDialog }))
+)
+const CommandPalette = lazy(() =>
+  import('@/components/palette/CommandPalette').then(({ CommandPalette }) => ({ default: CommandPalette }))
+)
+
+function OnDemandMount({ open, children }: { open: boolean; children: ReactNode }) {
+  const [hasOpened, setHasOpened] = useState(open)
+  useEffect(() => {
+    if (open) setHasOpened(true)
+  }, [open])
+
+  // Keep Radix mounted after the first open so it can animate out and restore focus.
+  return open || hasOpened ? <Suspense fallback={null}>{children}</Suspense> : null
+}
 
 export default function App() {
+  usePrefsStore((s) => s.locale)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const addBotOpen = useBotStore((s) => s.addBotOpen)
+  const onboardingOpen = useBotStore((s) => s.onboardingOpen)
+  const libraryOpen = usePromptStore((s) => s.libraryOpen)
+  const paletteOpen = useBotStore((s) => s.paletteOpen)
   const selectedBotId = useBotStore((s) => s.selectedBotId)
-  // Details only make sense next to a selected bot (and not while in Settings).
+  const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
+  const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
+  // Details slide open next to a selected bot or active collaboration room (and not while in Settings).
   const infoOpen = useBotStore(
-    (s) => !s.settingsOpen && s.infoPanelOpen && s.bots.some((b) => b.id === s.selectedBotId)
+    (s) =>
+      !s.settingsOpen &&
+      s.infoPanelOpen &&
+      (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom))
   )
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
 
@@ -36,8 +72,11 @@ export default function App() {
         account.platformId === 'grok' ||
         account.platformId === 'hark' ||
         account.platformId === 'dot' ||
+        account.platformId === 'gemini' ||
         account.platformId === 'hermes' ||
-        account.platformId === 'antigravity'
+        account.platformId === 'antigravity' ||
+        account.platformId === 'cue' ||
+        account.platformId === 'ds-bot'
       ) {
         void connectAccount(account.id)
       }
@@ -162,6 +201,18 @@ export default function App() {
   }, [])
 
   useEffect(() => startPrefsSync(), [])
+  useEffect(() => window.electron?.onOpenSettings?.(openSettingsFromMenu), [])
+  useEffect(() => {
+    // Only resume an explicitly connected bridge after a renderer reload.
+    if (sessionStorage.getItem('botark.slack.connected') !== '1') return
+    const bridge = window.electron?.slack
+    if (!bridge) return
+    let live = true
+    void bridge.request({ op: 'status' })
+      .then((state) => { if (live) applySlackConnection(bridge, state) })
+      .catch(() => {})
+    return () => { live = false }
+  }, [])
   useGlobalShortcuts()
 
   // Test harness for CDP/E2E scripts (dev, or ?e2e=1 / localStorage BOTHUB_E2E).
@@ -172,9 +223,10 @@ export default function App() {
         (new URLSearchParams(window.location.search).get('e2e') === '1' ||
           window.localStorage.getItem('BOTHUB_E2E') === '1'))
     if (!e2e) return
-    void import("@adapters/registry").then(({ adapterRegistry }) => {
-      ;(window as unknown as { __bothub?: unknown }).__bothub = {
+    Object.assign(window, {
+      __bothub: {
         store: useBotStore,
+        rooms: useRooms,
         prefs: usePrefsStore,
         adapterRegistry
       }
@@ -189,20 +241,33 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? '管理控制台' : '对话区'} resetKey={settingsOpen ? 'settings' : selectedBotId}>
-              {settingsOpen ? <SettingsView /> : <ChatArea />}
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : selectedBotId}>
+              <Suspense fallback={null}>
+                {settingsOpen ? <SettingsView /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
+              </Suspense>
             </ErrorBoundary>
           }
           aside={
-            <ErrorBoundary surface="右侧面板" resetKey={selectedBotId}>
-              <InfoPanel />
+            <ErrorBoundary surface={desktopCopy("右侧面板", "Right-side panel")} resetKey={selectedBotId}>
+              <Suspense fallback={null}>
+                {activeRoom ? <RoomInspectorPanel room={activeRoom} /> : <OnDemandMount open={infoOpen}><InfoPanel /></OnDemandMount>}
+              </Suspense>
             </ErrorBoundary>
           }
         />
       </div>
-      <AddBotDialog />
-      <OnboardingDialog />
-      <CommandPalette />
+      <OnDemandMount open={addBotOpen}>
+        <AddBotDialog />
+      </OnDemandMount>
+      <OnDemandMount open={onboardingOpen}>
+        <OnboardingDialog />
+      </OnDemandMount>
+      <OnDemandMount open={libraryOpen}>
+        <PromptLibraryDialog />
+      </OnDemandMount>
+      <OnDemandMount open={paletteOpen}>
+        <CommandPalette />
+      </OnDemandMount>
     </>
   )
 }

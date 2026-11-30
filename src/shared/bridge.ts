@@ -1,3 +1,6 @@
+import type { SlackBridge } from './slack'
+import type { WorkspaceBridge } from './workspace'
+import type { PortalBridge } from './workspacePortal'
 import type { MuseAutoLoginRequest, MuseAutoLoginResult } from './museBatch'
 import type {
   CreateWebViewRequest,
@@ -21,6 +24,7 @@ import type {
   UpdateStatusEvent,
   WebViewBounds,
   WebViewInfo,
+  OpenInPartitionRequest,
   GrokMainEvent,
   GrokOpenLoginRequest,
   GrokSetAccessTokenRequest,
@@ -47,18 +51,34 @@ import type {
   HermesRpcRequest,
   HermesRpcResponse,
   AntigravityAuthStatus,
+  AntigravityImportCredentialsRequest,
   AntigravityMainEvent,
   AntigravityOpenLoginRequest,
   AntigravityRpcRequest,
   AntigravityRpcResponse,
   AntigravitySendRequest,
   AntigravitySendResponse,
+  CueAuthSessionPayload,
+  CueAuthStatus,
+  CueImportCredentialsRequest,
+  CueMainEvent,
+  CueOpenLoginRequest,
+  CueRpcRequest,
+  CueRpcResponse,
+  DsBotAuthStatus,
+  DsBotConfigureRequest,
+  DsBotLocalDetection,
+  DsBotMainEvent,
+  DsBotRpcRequest,
+  DsBotRpcResponse,
   SecurityVaultStatus,
   VaultStatusRequest
 } from './ipc'
 import type {
   MobileBridgeLiveEvent,
   MobileRelayCommand,
+  MobileSendCommand,
+  MobileSendResult,
   MobileSyncStateView,
   MobileWorkspaceSnapshot
 } from './mobileSync'
@@ -77,6 +97,10 @@ export interface WebViewBridge {
   destroy(viewId: string): Promise<void>
   /** Wipe cookies/storage for an account partition (sign out). */
   clearPartition(accountId: string): Promise<void>
+  /** Navigate an existing view to a target http(s) URL (or reload if omitted). */
+  navigate(viewId: string, url?: string): Promise<WebViewInfo>
+  /** Open an authenticated in-app child window sharing the account's session partition & proxy. */
+  openInPartition(request: OpenInPartitionRequest): Promise<void>
 }
 
 /**
@@ -140,8 +164,13 @@ export interface MuseBridge {
     accountId: string,
     args: { filename: string; mimeType: string; dataBase64: string }
   ): Promise<{ path: string; filename: string; mimeType: string }>
+  syncIdentity(accountId: string): Promise<import('./ipc').MuseIdentityView>
   getProxy(accountId: string): Promise<MuseProxyView>
   setProxy(accountId: string, config: MuseProxyConfigInput): Promise<MuseProxyView>
+  testProxy(
+    accountId: string,
+    config?: MuseProxyConfigInput
+  ): Promise<import('./ipc').MuseProxyTestResult>
   listProxyPool(): Promise<MuseProxyPoolItemView[]>
   importProxyPool(
     rawText: string,
@@ -151,6 +180,7 @@ export interface MuseBridge {
   clearProxyPool(): Promise<MuseProxyPoolItemView[]>
   /** `keepIds`: accounts whose current slot is kept but who get no new one. */
   assignProxyPool(accountIds: string[], keepIds?: string[]): Promise<{ assignedCount: number; items: MuseProxyPoolItemView[] }>
+  testProxyPool(ids?: string[]): Promise<Record<string, import('./ipc').MuseProxyTestResult>>
 }
 
 export interface UpdateBridge {
@@ -209,12 +239,34 @@ export interface HermesBridge {
 export interface AntigravityBridge {
   openLogin(request: AntigravityOpenLoginRequest): Promise<AntigravityAuthStatus>
   cancelLogin(accountId: string): Promise<void>
+  importCredentials?(request: AntigravityImportCredentialsRequest): Promise<AntigravityAuthStatus>
   clearAuth(accountId: string): Promise<void>
   authStatus(accountId: string): Promise<AntigravityAuthStatus>
   sendMessage(request: AntigravitySendRequest): Promise<AntigravitySendResponse>
   cancelRun(accountId: string): Promise<void>
   rpc(request: AntigravityRpcRequest): Promise<AntigravityRpcResponse>
   onEvent(listener: (event: AntigravityMainEvent) => void): () => void
+}
+
+export interface CueBridge {
+  openLogin(request: CueOpenLoginRequest): Promise<CueAuthStatus>
+  cancelLogin(accountId: string): Promise<CueAuthStatus>
+  importCredentials(request: CueImportCredentialsRequest): Promise<CueAuthStatus>
+  clearAuth(accountId: string): Promise<CueAuthStatus>
+  authStatus(accountId: string): Promise<CueAuthStatus>
+  getSession(accountId: string): Promise<CueAuthSessionPayload>
+  rpc(request: CueRpcRequest): Promise<CueRpcResponse>
+  onEvent(listener: (event: CueMainEvent) => void): () => void
+}
+
+export interface DsBotBridge {
+  configure(request: DsBotConfigureRequest): Promise<DsBotAuthStatus>
+  detectLocal(): Promise<DsBotLocalDetection>
+  authStatus(accountId: string): Promise<DsBotAuthStatus>
+  listAccounts(): Promise<DsBotAuthStatus[]>
+  clearAuth(accountId: string): Promise<DsBotAuthStatus>
+  rpc(request: DsBotRpcRequest): Promise<DsBotRpcResponse>
+  onEvent(listener: (event: DsBotMainEvent) => void): () => void
 }
 
 export interface MobileSyncBridge {
@@ -232,6 +284,7 @@ export interface MobileSyncBridge {
   pushEvent(event: MobileBridgeLiveEvent): void
   onStateChanged(listener: (state: MobileSyncStateView) => void): () => void
   onCommand(listener: (command: MobileRelayCommand) => void): () => void
+  onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
 }
 
 export interface VaultBridge {
@@ -244,8 +297,11 @@ export interface VaultBridge {
 }
 
 export interface BotHubBridge {
+  readonly gemini?: import('./gemini').GeminiBridge
   /** Node-style platform string, e.g. "darwin", "win32", "linux". */
   readonly platform: string
+  readonly setDisplayLocale?: (locale: import('./displayLocale').DisplayLocale) => void
+  readonly onOpenSettings?: (listener: () => void) => () => void
   readonly versions: {
     readonly electron: string
     readonly chrome: string
@@ -259,6 +315,11 @@ export interface BotHubBridge {
   readonly dot: DotBridge
   readonly hermes: HermesBridge
   readonly antigravity: AntigravityBridge
+  readonly cue?: CueBridge
+  readonly dsBot?: DsBotBridge
   readonly mobileSync?: MobileSyncBridge
+  readonly slack?: SlackBridge
+  readonly workspace?: WorkspaceBridge
+  readonly workspacePortal?: PortalBridge
   readonly vault?: VaultBridge
 }

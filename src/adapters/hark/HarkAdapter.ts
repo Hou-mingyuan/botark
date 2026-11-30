@@ -1,7 +1,9 @@
 import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
-import type { HarkMainEvent, HarkRpcRequest, HarkRpcResponse } from '@shared/ipc'
+import type { HarkMainEvent } from '@shared/ipc'
+import { harkProjectId } from '@shared/harkProjects'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
+import { harkRpc, type HarkRequest } from './harkRequests'
 import {
   AdapterError,
   type AdapterEvent,
@@ -15,13 +17,17 @@ import {
   type Unsubscribe
 } from '../types'
 
-async function invokeHarkRpc(request: HarkRpcRequest): Promise<unknown> {
+async function invokeHarkRpc(request: HarkRequest, signal?: AbortSignal): Promise<unknown> {
   const bridge = getBotHubBridge()?.hark
   if (!bridge?.rpc) {
     throw new AdapterError('not-connected', 'Hark IPC unavailable (Electron main required)')
   }
-  const res = (await bridge.rpc(request)) as HarkRpcResponse
+  const res = await harkRpc(bridge, request, signal)
   if (!res.ok) {
+    if (request.op === 'sendMessage' && res.status === 0 &&
+      (res.code === 'send-timeout' || res.message === 'Hark POST /api/messages/send timed out')) {
+      throw new AdapterError('no-reply', 'Hark 发送超时，消息可能已经送达')
+    }
     throw new AdapterError(
       res.status === 401 ? 'not-connected' : 'network',
       res.message || `Hark RPC failed (${res.status})`
@@ -41,7 +47,7 @@ export class HarkAdapter implements PlatformAdapter {
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
-  private readonly mainConversationId = new Map<string, string>()
+  private readonly publishedReplies = new Set<string>()
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -58,6 +64,7 @@ export class HarkAdapter implements PlatformAdapter {
     if (event.type === 'activity') {
       this.emit({
         type: 'activity',
+        sessionId: event.sessionId,
         accountId: event.accountId,
         activity: {
           code: event.activityCode,
@@ -76,6 +83,7 @@ export class HarkAdapter implements PlatformAdapter {
         this.emit({
           type: 'typing',
           conversationId: convId,
+          sessionId: event.sessionId,
           accountId: event.accountId,
           isTyping: true
         })
@@ -84,6 +92,7 @@ export class HarkAdapter implements PlatformAdapter {
             type: 'message_delta',
             messageId: event.messageId,
             conversationId: convId,
+            sessionId: event.sessionId,
             accountId: event.accountId,
             text: event.text,
             tools: event.tools,
@@ -92,40 +101,10 @@ export class HarkAdapter implements PlatformAdapter {
           })
         }
       } else {
-        this.emit({
-          type: 'typing',
-          conversationId: convId,
-          accountId: event.accountId,
-          isTyping: false
+        this.finishReply({
+          id: event.messageId, conversationId: convId, sessionId: event.sessionId, accountId: event.accountId,
+          text: event.text, createdAt: Date.now(), tools: event.tools, media: event.media, richWidgets: event.richWidgets
         })
-        this.emit({
-          type: 'activity',
-          accountId: event.accountId,
-          activity: {
-            code: 'idle',
-            text: null,
-            emoji: null,
-            agentId: null,
-            subagents: 0,
-            busy: false
-          }
-        })
-        this.setStatus(event.accountId, 'online')
-        if (event.text || event.tools?.length || event.media?.length || event.richWidgets?.length) {
-          this.emit({
-            type: 'message',
-            message: {
-              id: event.messageId,
-              conversationId: convId,
-              accountId: event.accountId,
-              text: event.text,
-              createdAt: Date.now(),
-              tools: event.tools,
-              media: event.media,
-              richWidgets: event.richWidgets
-            }
-          })
-        }
       }
       return
     }
@@ -172,6 +151,26 @@ export class HarkAdapter implements PlatformAdapter {
     this.emit({ type: 'status', accountId, status, detail })
   }
 
+  private clearReplyActivity(accountId: string, conversationId: string, sessionId?: string): void {
+    this.emit({ type: 'typing', accountId, conversationId, sessionId, isTyping: false })
+    this.emit({
+      type: 'activity', accountId, sessionId,
+      activity: { code: 'idle', text: null, emoji: null, agentId: null, subagents: 0, busy: false }
+    })
+  }
+
+  private finishReply(message: IncomingMessage): void {
+    const { accountId, conversationId, sessionId, id } = message
+    const key = JSON.stringify([accountId, sessionId, id])
+    if (this.publishedReplies.has(key)) return
+    this.clearReplyActivity(accountId, conversationId, sessionId)
+    if (message.text || message.tools?.length || message.media?.length || message.richWidgets?.length) {
+      this.publishedReplies.add(key)
+      if (this.publishedReplies.size > 512) this.publishedReplies.delete(this.publishedReplies.values().next().value!)
+      this.emit({ type: 'message', message })
+    }
+  }
+
   private upsert(accountId: string, patch?: Partial<PlatformAccount>): void {
     const prev = this.accounts.get(accountId)
     this.accounts.set(accountId, {
@@ -203,7 +202,6 @@ export class HarkAdapter implements PlatformAdapter {
         return 'offline'
       }
       this.upsert(accountId, { displayName: status.displayName, handle: status.handle })
-      await this.refreshMainConversation(accountId).catch(() => undefined)
       this.setStatus(accountId, 'online')
       return 'online'
     } catch (error) {
@@ -229,7 +227,6 @@ export class HarkAdapter implements PlatformAdapter {
       const status = await bridge.openLogin({ accountId })
       if (status.signedIn) {
         this.upsert(accountId, { displayName: status.displayName, handle: status.handle })
-        await this.refreshMainConversation(accountId).catch(() => undefined)
         this.setStatus(accountId, 'online')
         return 'online'
       }
@@ -246,57 +243,37 @@ export class HarkAdapter implements PlatformAdapter {
     await bridge?.cancelLogin?.(accountId)
     this.accounts.delete(accountId)
     this.statuses.delete(accountId)
-    this.mainConversationId.delete(accountId)
-  }
-
-  private async refreshMainConversation(accountId: string): Promise<string | undefined> {
-    const data = (await invokeHarkRpc({
-      accountId,
-      op: 'mainConversation',
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
-    })) as { conversationId?: string }
-    if (data?.conversationId) {
-      this.mainConversationId.set(accountId, data.conversationId)
-      return data.conversationId
-    }
-    // Fall back to list
-    const listed = await invokeHarkRpc({ accountId, op: 'listConversations' })
-    const id = pickFirstConversationId(listed)
-    if (id) this.mainConversationId.set(accountId, id)
-    return id
   }
 
   async sendMessage(message: OutgoingMessage): Promise<SendReceipt> {
+    message.signal?.throwIfAborted()
     this.bindBridgeEvents()
-    let conversationId =
-      this.mainConversationId.get(message.accountId) ??
-      (await this.refreshMainConversation(message.accountId))
-    if (!conversationId) {
-      throw new AdapterError('network', 'No Hark conversation id (main/list empty)')
+    const sessionId = harkProjectId(message.sessionId)
+    if (!sessionId && (message.sessionId !== undefined || message.conversationId.startsWith('room-turn-'))) {
+      throw new AdapterError('network', 'No Hark project ID')
     }
-
+    const before = (await invokeHarkRpc(sessionId
+      ? { accountId: message.accountId, op: 'conversationSnapshot', conversationId: sessionId }
+      : { accountId: message.accountId, op: 'mainConversation' }
+    )) as { conversationId?: string; messages: Array<{ id: string }> } | null
+    message.signal?.throwIfAborted()
+    const conversationId = harkProjectId(before?.conversationId)
+    if (!conversationId || (sessionId && sessionId !== conversationId)) {
+      throw new AdapterError('network', 'No matching Hark conversation ID')
+    }
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
     this.setStatus(message.accountId, 'busy')
     this.emit({
       type: 'typing',
+      sessionId: conversationId,
       conversationId: message.conversationId,
       accountId: message.accountId,
       isTyping: true
     })
 
     let accepted = false
+    let settledByReply = false
     try {
-      const before = (await invokeHarkRpc({
-        accountId: message.accountId,
-        op: 'mainConversation',
-        timezone: timeZone
-      })) as { conversationId?: string; messages?: Array<{ id: string }> }
-      // The main conversation can change server-side (reset, new day); the
-      // cached id was never refreshed, so sends went to a stale thread.
-      if (before?.conversationId && before.conversationId !== conversationId) {
-        conversationId = before.conversationId
-        this.mainConversationId.set(message.accountId, conversationId)
-      }
       const beforeMsgs = Array.isArray(before?.messages) ? before.messages : []
       const afterIds = beforeMsgs.map((m) => m.id)
 
@@ -319,7 +296,9 @@ export class HarkAdapter implements PlatformAdapter {
       }
 
       accepted = true
+      const acceptedAt = Date.now()
       message.onAccepted?.()
+      message.signal?.throwIfAborted()
       if (sent?.idempotencyKey) afterIds.push(sent.idempotencyKey)
 
       const polled = (await invokeHarkRpc({
@@ -329,101 +308,67 @@ export class HarkAdapter implements PlatformAdapter {
         botId: message.conversationId,
         responseMessageId: sent?.responseMessageId,
         timezone: timeZone,
-        afterMessageCount: beforeMsgs.length,
-        afterMessageIds: afterIds,
+        afterMessageIds: sent?.responseMessageId ? undefined : afterIds,
+        requestId: createId('hark_watch'),
         timeoutMs: 90_000
-      })) as {
+      }, message.signal)) as {
+        outcome?: 'completed' | 'timed-out' | 'cancelled' | 'failed'
+        error?: string
         reply?: {
           id: string
           content: string
           role: string
           tools?: import('../types').MuseToolCall[]
+          media?: import('../types').MuseMediaPart[]
           richWidgets?: import('../types').MuseRichWidget[]
         } | null
       }
 
-      this.emit({
-        type: 'typing',
-        conversationId: message.conversationId,
-        accountId: message.accountId,
-        isTyping: false
-      })
-      this.emit({
-        type: 'activity',
-        accountId: message.accountId,
-        activity: {
-          code: 'idle',
-          text: null,
-          emoji: null,
-          agentId: null,
-          subagents: 0,
-          busy: false
-        }
-      })
-
-      const replyText = polled?.reply?.content?.trim() ?? ''
-      const replyTools = polled?.reply?.tools
-      const replyRich = polled?.reply?.richWidgets
-      if (replyText || replyTools?.length || replyRich?.length) {
-        const rawReplyId = polled?.reply?.id
-        const normalizedReplyId = rawReplyId
-          ? rawReplyId.startsWith('hark_')
-            ? rawReplyId
-            : `hark_${rawReplyId}`
-          : createId('msg')
-        const incoming: IncomingMessage & {
-          tools?: import('../types').MuseToolCall[]
-          richWidgets?: import('../types').MuseRichWidget[]
-        } = {
-          id: normalizedReplyId,
+      message.signal?.throwIfAborted()
+      if (polled?.outcome === 'cancelled') throw new AdapterError('no-reply', 'Hark 回复已取消')
+      if (polled?.outcome === 'failed') throw new AdapterError('no-reply', polled.error || 'Hark 回复失败')
+      const reply = polled?.outcome === 'timed-out' ? null : polled?.reply
+      if (reply) {
+        this.finishReply({
+          id: reply.id.startsWith('hark_') ? reply.id : `hark_${reply.id}`,
+          sessionId: conversationId,
           conversationId: message.conversationId,
           accountId: message.accountId,
-          text: replyText,
+          text: reply.content.trim(),
           createdAt: Date.now(),
-          ...(replyTools?.length ? { tools: replyTools } : {}),
-          ...(replyRich?.length ? { richWidgets: replyRich } : {})
-        }
-        this.emit({ type: 'message', message: incoming })
+          tools: reply.tools, media: reply.media, richWidgets: reply.richWidgets
+        })
+        settledByReply = true
       }
 
       this.setStatus(message.accountId, 'online')
       return {
-        messageId: createId('msg'),
-        acceptedAt: Date.now(),
+        messageId: sent?.idempotencyKey ?? createId('msg'),
+        acceptedAt,
         sessionId: conversationId,
-        ...(replyText || replyTools?.length || replyRich?.length ? {} : { noReply: true })
+        ...(reply && (reply.content.trim() || reply.tools?.length || reply.media?.length || reply.richWidgets?.length)
+          ? {} : { noReply: true })
       }
     } catch (error) {
-      this.emit({
-        type: 'typing',
-        conversationId: message.conversationId,
-        accountId: message.accountId,
-        isTyping: false
-      })
-      this.emit({
-        type: 'activity',
-        accountId: message.accountId,
-        activity: {
-          code: 'idle',
-          text: null,
-          emoji: null,
-          agentId: null,
-          subagents: 0,
-          busy: false
-        }
-      })
       const detail = error instanceof Error ? error.message : String(error)
-      // A send that timed out may have landed (harkFetch never retries writes):
-      // report it as unanswered so the user does not blindly double-send.
-      const writeTimedOut = /Hark (POST|PUT|PATCH) \S+ timed out/.test(detail)
-      if (accepted || writeTimedOut) {
-        // The message is (or may be) on Hark already; only the answer is missing.
+      if (error instanceof AdapterError && error.code === 'no-reply') {
         this.setStatus(message.accountId, 'online')
+        throw error
+      }
+      if (accepted) {
+        this.setStatus(message.accountId, 'online')
+        if (message.signal?.aborted) {
+          const cancelled = new AdapterError('no-reply', 'Hark 回复已取消')
+          cancelled.name = 'AbortError'
+          throw cancelled
+        }
         throw new AdapterError('no-reply', `Hark 已收到消息，但读取回复失败：${detail}`)
       }
       const next = statusAfterSendFailure(error)
       this.setStatus(message.accountId, next, next === 'error' ? detail : undefined)
       throw error instanceof AdapterError ? error : new AdapterError('network', detail)
+    } finally {
+      if (!settledByReply) this.clearReplyActivity(message.accountId, message.conversationId, conversationId)
     }
   }
 
@@ -441,19 +386,6 @@ export class HarkAdapter implements PlatformAdapter {
   getStatus(accountId: string): ConnectionStatus {
     return this.statuses.get(accountId) ?? 'offline'
   }
-}
-
-function pickFirstConversationId(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== 'object') return undefined
-  const root = payload as Record<string, unknown>
-  const list =
-    (Array.isArray(root['conversations']) && root['conversations']) ||
-    (Array.isArray(root['items']) && root['items']) ||
-    (Array.isArray(payload) ? payload : null)
-  if (!Array.isArray(list) || list.length === 0) return undefined
-  const first = list[0] as Record<string, unknown>
-  const id = first?.['id'] ?? first?.['conversationId']
-  return typeof id === 'string' ? id : undefined
 }
 
 export function createHarkAdapter(): HarkAdapter {

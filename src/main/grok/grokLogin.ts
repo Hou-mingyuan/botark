@@ -1,15 +1,24 @@
+import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { BrowserWindow, session as electronSession, shell, type WebContents } from 'electron'
+import { getAppWindowIcon } from '../appIcon'
+import {
+  attachGoogleOAuthWebContentsGuard,
+  buildGoogleFallbackBannerScript,
+  GOOGLE_BLOCK_CHECK_SCRIPT,
+  installGoogleOAuthHeaderGuard,
+  isGoogleBlockedOrPasskeyText
+} from '../googleOAuthUaGuard'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { partitionForAccount } from '../webContentsViewManager'
-import { setGrokMainAuth } from './grokAuthStore'
 import { getOrCreateGrokMachineId } from './grokMachineId'
 import {
   createPkce,
   createSandPollWake,
   extractAccountHandleFromJwt,
+  grokCredentialRevision,
   parseWorkosCookieOrToken,
-  persistSandTokens,
   pollSandAuth,
+  replaceGrokCredentials,
   sandLoginUrl
 } from './grokSandAuth'
 
@@ -71,19 +80,15 @@ export function accessTokenFromWorkosCookie(
   return parseWorkosCookieOrToken(raw)
 }
 
-function cleanChromeUserAgent(rawUa: string): string {
-  return rawUa
-    .replace(/\s*Electron\/[^\s]+/gi, '')
-    .replace(/\s*(?:BotArk|BotHub)\/[^\s]+/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-}
-
 export function cancelGrokLogin(accountId: string): void {
   const flight = activeLogins.get(accountId)
   if (!flight) return
   activeLogins.delete(accountId)
   flight.cancel(true)
+}
+
+export function cancelAllGrokLogins(): void {
+  for (const accountId of activeLogins.keys()) cancelGrokLogin(accountId)
 }
 
 /**
@@ -109,16 +114,22 @@ export async function openGrokLoginWindow(
     existing.wake()
     return
   }
-  if (existing) {
-    existing.cancel(true)
-    activeLogins.delete(accountId)
-  }
+  if (existing) cancelGrokLogin(accountId)
 
-  // Enforce per-account proxy (or system proxy mode) BEFORE loading any network URL.
-  await applyProxyToPartition(accountId)
+  const revision = grokCredentialRevision(accountId)
+  const flight: ActiveLoginFlight = { cancel: () => undefined, wake: () => undefined }
+  activeLogins.set(accountId, flight)
+  try {
+    await applyProxyToPartition(accountId)
+  } catch (error) {
+    if (activeLogins.get(accountId) === flight) activeLogins.delete(accountId)
+    throw error
+  }
+  if (activeLogins.get(accountId) !== flight) return
 
   const partition = partitionForAccount(accountId)
   const ses = electronSession.fromPartition(partition)
+  installGoogleOAuthHeaderGuard(ses)
   const machineId = getOrCreateGrokMachineId(accountId)
   const { verifier, challenge, uuid } = createPkce()
   const deepUrl = sandLoginUrl(challenge, uuid)
@@ -160,46 +171,25 @@ export async function openGrokLoginWindow(
     if (settling || aborted) return
     if (!accessToken || accessToken.length < 20) return
     settling = true
-    activeLogins.delete(accountId)
+    if (activeLogins.get(accountId) === flight) activeLogins.delete(accountId)
     cleanupTimersAndPopups()
 
     const resolvedSlot =
       extractAccountHandleFromJwt(accessToken) ?? finishOpts.accountSlot
 
-    setGrokMainAuth({
-      accountId,
-      accessToken,
-      accountSlot: resolvedSlot,
-      teamId: finishOpts.teamId,
-      machineId
+    const authKind = finishOpts.authKind ?? (finishOpts.fromPkce ? 'cursor' : 'web')
+    void replaceGrokCredentials(accountId, () => ({
+      accessToken, refreshToken: finishOpts.refreshToken, authId: resolvedSlot,
+      selectedTeamId: finishOpts.teamId, xaiIssuer: finishOpts.xaiIssuer,
+      xaiClientId: finishOpts.xaiClientId, expiresAtMs: finishOpts.expiresAtMs, authKind
+    }), {
+      expectedRevision: revision, machineId,
+      committed: () => captureListener?.({
+        accountId, signedIn: true, accountSlot: resolvedSlot, teamId: finishOpts.teamId, machineId, authKind
+      })
+    }).catch((error) => console.error('[grok] auth capture failed', error)).finally(() => {
+      if (win && !win.isDestroyed()) win.close()
     })
-    if (finishOpts.fromPkce || finishOpts.refreshToken || finishOpts.authKind) {
-      void persistSandTokens(accountId, {
-        accessToken,
-        refreshToken: finishOpts.refreshToken,
-        authId: resolvedSlot,
-        selectedTeamId: finishOpts.teamId,
-        xaiIssuer: finishOpts.xaiIssuer,
-        xaiClientId: finishOpts.xaiClientId,
-        expiresAtMs: finishOpts.expiresAtMs,
-        authKind: finishOpts.authKind ?? 'cursor'
-      }).catch((err) => console.warn('[grok] safeStorage persist failed', err))
-    }
-
-    const payload: GrokAuthCaptured = {
-      accountId,
-      signedIn: true,
-      accountSlot: resolvedSlot,
-      teamId: finishOpts.teamId,
-      machineId,
-      authKind: finishOpts.authKind ?? (finishOpts.fromPkce ? 'cursor' : 'web')
-    }
-    try {
-      captureListener?.(payload)
-    } catch (error) {
-      console.error('[grok] auth capture listener failed', error)
-    }
-    if (win && !win.isDestroyed()) win.close()
   }
 
   const cancel = (silent = false) => {
@@ -218,6 +208,8 @@ export async function openGrokLoginWindow(
       }
     }
   }
+  flight.cancel = cancel
+  flight.wake = () => pollWake.wake()
 
   // Primary path: official PKCE /auth/poll via account/system proxy
   void pollSandAuth(uuid, verifier, {
@@ -249,22 +241,20 @@ export async function openGrokLoginWindow(
 
   // System default browser mode: open external browser + poll in background
   if (opts.openInBrowser) {
-    activeLogins.set(accountId, {
-      cancel,
-      wake: () => pollWake.wake()
-    })
     await shell.openExternal(deepUrl)
     return
   }
 
+  const windowIcon = getAppWindowIcon()
   win = new BrowserWindow({
     width: 920,
     height: 720,
     minWidth: 680,
     minHeight: 540,
-    title: '登录 Grok Bot',
+    title: nativeDisplayCopy("登录 Grok Bot", "Sign in to Grok Bot"),
     backgroundColor: '#f7f7f8',
     autoHideMenuBar: true,
+    ...(windowIcon ? { icon: windowIcon } : {}),
     parent: parent && !parent.isDestroyed() ? parent : undefined,
     webPreferences: {
       partition,
@@ -275,14 +265,7 @@ export async function openGrokLoginWindow(
     }
   })
 
-  const cleanUa = cleanChromeUserAgent(win.webContents.getUserAgent())
-  win.webContents.setUserAgent(cleanUa)
-
-  activeLogins.set(accountId, {
-    win,
-    cancel,
-    wake: () => pollWake.wake()
-  })
+  flight.win = win
 
   const guardDeepLinks = (wc: WebContents): void => {
     const intercept = (event: Electron.Event, url: string) => {
@@ -297,6 +280,7 @@ export async function openGrokLoginWindow(
   }
 
   guardDeepLinks(win.webContents)
+  attachGoogleOAuthWebContentsGuard(win.webContents, ses)
 
   // Keep OAuth popups (Google, X, Apple, GitHub, WorkOS) inside the same partition
   // as clean child windows so `window.opener` works natively without external browser bounces.
@@ -305,13 +289,14 @@ export async function openGrokLoginWindow(
       pollWake.wake()
       return { action: 'deny' }
     }
-    if (/^https?:\/\//i.test(url)) {
+    if (url === 'about:blank' || /^https?:\/\//i.test(url)) {
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
           width: 520,
           height: 680,
-          title: '安全授权',
+          title: nativeDisplayCopy("安全授权", "Secure sign-in"),
+          ...(windowIcon ? { icon: windowIcon } : {}),
           parent: win && !win.isDestroyed() ? win : undefined,
           autoHideMenuBar: true,
           webPreferences: {
@@ -326,10 +311,59 @@ export async function openGrokLoginWindow(
     return { action: 'deny' }
   })
 
+  let handedOffToBrowser = false
+  let lastBlockCheckAt = 0
+  const maybeFallbackOnGoogleBlock = async (
+    wc: WebContents,
+    childWin?: BrowserWindow
+  ): Promise<void> => {
+    if (handedOffToBrowser || settling || aborted || wc.isDestroyed()) return
+    try {
+      const url = wc.getURL()
+      if (!/^https:\/\/accounts\.(?:google|youtube)\.com\//i.test(url)) return
+      const now = Date.now()
+      if (now - lastBlockCheckAt < 150) return
+      lastBlockCheckAt = now
+      const bodyText = (await wc.executeJavaScript(GOOGLE_BLOCK_CHECK_SCRIPT, true)) as string
+      if (!isGoogleBlockedOrPasskeyText(bodyText, url)) return
+      if (!handedOffToBrowser && !settling && !aborted) {
+        handedOffToBrowser = true
+        void shell.openExternal(deepUrl)
+        if (childWin && !childWin.isDestroyed()) {
+          try {
+            childWin.close()
+          } catch {
+            /* ignore */
+          }
+        }
+        if (win && !win.isDestroyed()) {
+          void win.webContents
+            .executeJavaScript(
+              buildGoogleFallbackBannerScript({
+                title: nativeDisplayCopy("已自动切换至系统默认浏览器完成 Google 授权", "Google sign-in opened in your default browser."),
+                detail: nativeDisplayCopy("请在系统浏览器中完成登录并确认授权，完成后 BotArk 将自动同步账号与 Bot。", "Finish signing in and confirm access in your browser. BotArk will then sync your account and bots.")
+              }),
+              true
+            )
+            .catch(() => undefined)
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   win.webContents.on('did-create-window', (childWin) => {
     childPopups.add(childWin)
-    childWin.webContents.setUserAgent(cleanUa)
     guardDeepLinks(childWin.webContents)
+    attachGoogleOAuthWebContentsGuard(childWin.webContents, ses)
+    const onChildNav = () => {
+      void maybeFallbackOnGoogleBlock(childWin.webContents, childWin)
+    }
+    childWin.webContents.on('did-finish-load', onChildNav)
+    childWin.webContents.on('did-navigate', onChildNav)
+    childWin.webContents.on('did-navigate-in-page', onChildNav)
+    childWin.webContents.on('did-redirect-navigation', onChildNav)
     childWin.on('closed', () => {
       childPopups.delete(childWin)
       pollWake.wake()
@@ -399,10 +433,16 @@ export async function openGrokLoginWindow(
   win.webContents.on('did-finish-load', () => {
     pollWake.wake()
     void checkCookiesAndAutoConfirm()
+    if (win && !win.isDestroyed()) void maybeFallbackOnGoogleBlock(win.webContents)
   })
   win.webContents.on('did-navigate', () => {
     pollWake.wake()
     void checkCookiesAndAutoConfirm()
+    if (win && !win.isDestroyed()) void maybeFallbackOnGoogleBlock(win.webContents)
+  })
+  win.webContents.on('did-redirect-navigation', () => {
+    pollWake.wake()
+    if (win && !win.isDestroyed()) void maybeFallbackOnGoogleBlock(win.webContents)
   })
 
   autoConfirmTimer = setInterval(() => {
@@ -413,7 +453,7 @@ export async function openGrokLoginWindow(
     const wasSettling = settling
     const wasSilent = silentAbort
     aborted = true
-    activeLogins.delete(accountId)
+    if (activeLogins.get(accountId) === flight) activeLogins.delete(accountId)
     cleanupTimersAndPopups()
     pollWake.wake()
 

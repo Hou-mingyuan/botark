@@ -9,7 +9,7 @@
  *    `hardenVaultFilePermissions`) surfaced in the Right-Side Inspector & Settings.
  * 3. Shared macOS `Developer ID Application` code-signature detector for `updater.ts`.
  */
-import { execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, ipcMain, safeStorage } from 'electron'
@@ -22,7 +22,7 @@ import {
   type SecurityVaultStatus,
   type VaultStatusRequest
 } from '@shared/ipc'
-import { readJsonFile, writeJsonAtomic } from './jsonFile'
+import { readJsonFile, writeJsonAtomicAsync } from './jsonFile'
 import { getProxyView, ProxyConfigUnreadableError } from './muse/accountProxy'
 import { partitionForAccount } from './webContentsViewManager'
 
@@ -44,13 +44,16 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'proxy-pool', label: '全局代理池密文库', fileName: 'muse-proxy-pool.json' },
   { id: 'grok-tokens', label: 'Grok Sand 令牌保险箱', fileName: 'grok-sand-tokens.json' },
   { id: 'dot-tokens', label: 'Dot OAuth 凭据保险箱', fileName: 'dot-accounts.json' },
+  { id: 'cue-tokens', label: 'Cue 会话凭据保险箱', fileName: 'cue-tokens.json' },
   { id: 'hermes-accounts', label: 'Hermes 网关密钥保险箱', fileName: 'hermes-accounts.json' },
+  { id: 'dsbot-accounts', label: 'DS Bot 凭据与密钥保险箱', fileName: 'dsbot-accounts.json' },
+  { id: 'mcp-registry', label: 'MCP 服务密钥库', fileName: 'mcp-registry.json' },
   { id: 'mobile-sync', label: 'iOS 配对设备令牌哈希库', fileName: 'mobile-sync-devices.json' },
   { id: 'secrets-vault', label: '记忆快照与私密数据保险箱', fileName: VAULT_FILE }
 ]
 
 const PLATFORM_SECURITY_SPECS: Record<
-  'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity',
+  'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini',
   { transportProtocol: string; credentialIsolation: string }
 > = {
   'meta-muse': {
@@ -69,6 +72,10 @@ const PLATFORM_SECURITY_SPECS: Record<
     transportProtocol: 'Calpico REST + Celsius WSS（TLS 1.3）',
     credentialIsolation: '系统钥匙串 SafeStorage 令牌库 + 加密记忆迁移保险箱'
   },
+  gemini: {
+    transportProtocol: 'Gemini REST + SSE · 主进程代理转发',
+    credentialIsolation: '系统钥匙串加密 API Key + 独立网页会话分区'
+  },
   hermes: {
     transportProtocol: 'Hermes Gateway REST + Native Session SSE（主进程代理转发）',
     credentialIsolation: '系统钥匙串 SafeStorage API Key 密文存储（渲染层零密钥暴露）'
@@ -76,6 +83,14 @@ const PLATFORM_SECURITY_SPECS: Record<
   antigravity: {
     transportProtocol: 'Google gRPC-Web (JSPB) + StreamAgentStateUpdates（TLS 1.3）',
     credentialIsolation: '独立 persist 分区 Google 会话 + 主进程 SAPISIDHASH 签名（渲染层零 Cookie 接触）'
+  },
+  cue: {
+    transportProtocol: 'Manus Connect-RPC + REST v2（TLS 1.3 · 主进程代理转发）',
+    credentialIsolation: '独立 persist 分区 + 系统钥匙串 SafeStorage 密文存储（渲染层零密钥暴露）'
+  },
+  'ds-bot': {
+    transportProtocol: 'DS Bot Native Channel SSE / Noise_IK 端到端加密中继 / MCP Streamable HTTP',
+    credentialIsolation: '系统钥匙串 SafeStorage 加密存储令牌、Cookie 与 X25519 私钥（渲染层零暴露）'
   }
 }
 
@@ -95,8 +110,8 @@ function readVault(): VaultStore {
   )
 }
 
-function writeVault(store: VaultStore): void {
-  writeJsonAtomic(vaultPath(), store, 0o600)
+function writeVault(store: VaultStore): Promise<void> {
+  return writeJsonAtomicAsync(vaultPath(), store)
 }
 
 function validateKey(key: string): string {
@@ -107,18 +122,32 @@ function validateKey(key: string): string {
   return trimmed
 }
 
+function isPrivateKey(key: string): boolean {
+  return key.startsWith('internal.')
+}
+
+function validatePublicKey(key: string): string {
+  const cleanKey = validateKey(key)
+  if (isPrivateKey(cleanKey)) throw new Error('Private vault key')
+  return cleanKey
+}
+
+async function isSafeStorageAvailable(): Promise<boolean> {
+  try {
+    return typeof safeStorage.isAsyncEncryptionAvailable === 'function'
+      ? await safeStorage.isAsyncEncryptionAvailable()
+      : Boolean(safeStorage.isEncryptionAvailable?.())
+  } catch {
+    return false
+  }
+}
+
 export async function isVaultEncryptionAvailable(): Promise<boolean> {
   try {
-    if (typeof safeStorage.isAsyncEncryptionAvailable === 'function') {
-      return await safeStorage.isAsyncEncryptionAvailable()
-    }
-    if (typeof safeStorage.isEncryptionAvailable === 'function') {
-      return safeStorage.isEncryptionAvailable()
-    }
+    return await isSafeStorageAvailable() && safeStorage.getSelectedStorageBackend?.() !== 'basic_text'
   } catch {
-    /* unavailable */
+    return false
   }
-  return false
 }
 
 async function encryptPayload(plaintext: string): Promise<string> {
@@ -134,7 +163,8 @@ async function encryptPayload(plaintext: string): Promise<string> {
 }
 
 async function decryptPayload(encBase64: string): Promise<string> {
-  const available = await isVaultEncryptionAvailable()
+  // Allow recovery of legacy ciphertext from the backend that wrote it.
+  const available = await isSafeStorageAvailable()
   if (!available) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，无法解密保险箱数据')
   }
@@ -146,9 +176,15 @@ async function decryptPayload(encBase64: string): Promise<string> {
   return safeStorage.decryptString(buf)
 }
 
+/** Main-process namespace enumeration for private credential cleanup. */
+export function listVaultKeys(prefix: string): string[] {
+  return Object.keys(readVault()).filter((key) => key.startsWith(prefix))
+}
+
 export async function getVaultSecret(key: string): Promise<string | null> {
   const cleanKey = validateKey(key)
-  const entry = readVault()[cleanKey]
+  const store = readVault()
+  const entry = Object.hasOwn(store, cleanKey) ? store[cleanKey] : undefined
   if (!entry?.enc) return null
   try {
     return await decryptPayload(entry.enc)
@@ -170,77 +206,93 @@ export async function setVaultSecret(
     await deleteVaultSecret(cleanKey)
     return { ok: true, encrypted: true, updatedAtMs: Date.now() }
   }
-  const enc = await encryptPayload(value)
-  const updatedAtMs = Date.now()
-  await withVaultLock(() => {
-    const store = readVault()
-    store[cleanKey] = { enc, updatedAtMs }
-    writeVault(store)
+  return withVaultLock(async () => {
+    const enc = await encryptPayload(value)
+    const updatedAtMs = Date.now()
+    const store = { ...readVault(), [cleanKey]: { enc, updatedAtMs } }
+    await writeVault(store)
+    return { ok: true, encrypted: true, updatedAtMs }
   })
-  return { ok: true, encrypted: true, updatedAtMs }
 }
 
 export async function deleteVaultSecret(key: string): Promise<void> {
   const cleanKey = validateKey(key)
-  await withVaultLock(() => {
+  await withVaultLock(async () => {
     const store = readVault()
-    if (cleanKey in store) {
+    if (Object.hasOwn(store, cleanKey)) {
       delete store[cleanKey]
-      writeVault(store)
+      await writeVault(store)
     }
   })
 }
 
 export async function clearAllVaultSecrets(): Promise<void> {
-  await withVaultLock(() => {
-    writeVault({})
-  })
+  await withVaultLock(() => writeVault({}))
 }
 
-let cachedSignatureInfo: { codeSigned: boolean; authority?: string } | null = null
+function clearPublicVaultSecrets(): Promise<void> {
+  return withVaultLock(() => writeVault(Object.fromEntries(
+    Object.entries(readVault()).filter(([key]) => isPrivateKey(key))
+  )))
+}
+
+type MacSignatureInfo = { codeSigned: boolean; authority?: string }
+let signaturePromise: Promise<MacSignatureInfo> | undefined
 
 /**
  * Inspect whether the running macOS `.app` bundle carries a valid
- * `Developer ID Application` signature (cached per process).
+ * `Developer ID Application` signature without blocking the main process
+ * (single-flight, cached per process).
  */
-export function inspectMacCodeSignature(): { codeSigned: boolean; authority?: string } {
-  if (cachedSignatureInfo) return cachedSignatureInfo
+export function inspectMacCodeSignature(): Promise<MacSignatureInfo> {
+  if (signaturePromise) return signaturePromise
   if (process.platform !== 'darwin' || !app.isPackaged) {
-    cachedSignatureInfo = { codeSigned: process.platform !== 'darwin' && Boolean(app.isPackaged) }
-    return cachedSignatureInfo
+    signaturePromise = Promise.resolve({ codeSigned: process.platform !== 'darwin' && Boolean(app.isPackaged) })
+    return signaturePromise
   }
-  try {
+  signaturePromise = new Promise<MacSignatureInfo>((resolve) => {
     const exe = process.execPath
     const appIdx = exe.indexOf('.app/')
     const bundlePath = appIdx > 0 ? exe.slice(0, appIdx + 4) : exe
-    const out = execFileSync('/usr/bin/codesign', ['-dv', '--verbose=2', bundlePath], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 3_500
-    })
-    return parseCodesignOutput(out)
-  } catch (err) {
-    // `codesign -dv` writes signature metadata to stderr on exit 0, or throws on unsigned.
-    const stderr =
-      err && typeof err === 'object' && 'stderr' in err
-        ? String((err as { stderr?: unknown }).stderr ?? '')
-        : ''
-    if (stderr) {
-      return parseCodesignOutput(stderr)
+    let child: ReturnType<typeof spawn>
+    try {
+      // `codesign -dv` writes its signature metadata to stderr.
+      child = spawn('/usr/bin/codesign', ['-dv', '--verbose=2', bundlePath], {
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch {
+      resolve({ codeSigned: false })
+      return
     }
-    cachedSignatureInfo = { codeSigned: false }
-    return cachedSignatureInfo
-  }
-}
-
-function parseCodesignOutput(raw: string): { codeSigned: boolean; authority?: string } {
-  const match = /^Authority=(Developer ID Application:[^\r\n]+)$/m.exec(raw)
-  if (match?.[1]) {
-    cachedSignatureInfo = { codeSigned: true, authority: match[1].trim() }
-    return cachedSignatureInfo
-  }
-  cachedSignatureInfo = { codeSigned: false }
-  return cachedSignatureInfo
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const finish = (info: MacSignatureInfo) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(info)
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+    }, 3_500)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 65_536) stdout += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 65_536) stderr += chunk.toString('utf8')
+    })
+    child.on('error', () => finish({ codeSigned: false }))
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish({ codeSigned: false })
+        return
+      }
+      const match = /^Authority=(Developer ID Application:[^\r\n]+)$/m.exec(`${stdout}\n${stderr}`)
+      finish(match?.[1] ? { codeSigned: true, authority: match[1].trim() } : { codeSigned: false })
+    })
+  })
+  return signaturePromise
 }
 
 function countEntriesInStore(filePath: string): number {
@@ -324,8 +376,7 @@ export function hardenVaultFilePermissions(): number {
 export async function getSecurityVaultStatus(
   req: VaultStatusRequest = {}
 ): Promise<SecurityVaultStatus> {
-  const keychainAvailable = await isVaultEncryptionAvailable()
-  const sig = inspectMacCodeSignature()
+  const [keychainAvailable, sig] = await Promise.all([isVaultEncryptionAvailable(), inspectMacCodeSignature()])
   const stores = AUDITED_STORES.map(auditStoreFile)
 
   let accountAudit: SecurityAccountAudit | undefined
@@ -391,24 +442,24 @@ export function registerVaultIpc(): void {
 
   ipcMain.handle(VAULT_CHANNELS.getSecret, async (_event, key: unknown) => {
     if (typeof key !== 'string') throw new TypeError('Vault key required')
-    return getVaultSecret(key)
+    return getVaultSecret(validatePublicKey(key))
   })
 
   ipcMain.handle(VAULT_CHANNELS.setSecret, async (_event, key: unknown, value: unknown) => {
     if (typeof key !== 'string' || typeof value !== 'string') {
       throw new TypeError('Vault key and string value required')
     }
-    return setVaultSecret(key, value)
+    return setVaultSecret(validatePublicKey(key), value)
   })
 
   ipcMain.handle(VAULT_CHANNELS.deleteSecret, async (_event, key: unknown) => {
     if (typeof key !== 'string') throw new TypeError('Vault key required')
-    await deleteVaultSecret(key)
+    await deleteVaultSecret(validatePublicKey(key))
     return { ok: true as const }
   })
 
   ipcMain.handle(VAULT_CHANNELS.clearAll, async () => {
-    await clearAllVaultSecrets()
+    await clearPublicVaultSecrets()
     return { ok: true as const }
   })
 

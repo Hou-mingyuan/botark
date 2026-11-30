@@ -1,5 +1,5 @@
 import { createId } from '@shared/id'
-import type { AntigravityMainEvent } from '@shared/ipc'
+import type { AntigravityTurnEvent } from '../../main/antigravity/antigravityProtocol'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { statusAfterSendFailure } from '../sendFailure'
 import {
@@ -15,6 +15,22 @@ import {
   type Unsubscribe
 } from '../types'
 
+interface TurnOutcome {
+  hasReply: boolean
+  sessionId?: string
+}
+
+interface PendingTurn {
+  id: string
+  conversationId: string
+  waiting: boolean
+  acceptedAt?: number
+  onAccepted?: () => void
+  resolve: (outcome: TurnOutcome) => void
+  reject: (error: AdapterError) => void
+  cleanupAbort?: () => void
+}
+
 /**
  * Google Antigravity Cloud Agents adapter (`https://antigravity.google.com/`).
  *
@@ -29,6 +45,7 @@ export class AntigravityAdapter implements PlatformAdapter {
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
+  private readonly pendingTurns = new Map<string, PendingTurn>()
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -41,83 +58,89 @@ export class AntigravityAdapter implements PlatformAdapter {
     this.bridgeUnsub = b.antigravity.onEvent((event) => this.handleMainEvent(event))
   }
 
-  private handleMainEvent(event: AntigravityMainEvent): void {
-    if (event.type === 'activity') {
-      this.emit({
-        type: 'activity',
-        accountId: event.accountId,
-        activity: {
-          code: event.activityCode,
-          text: event.activityText ?? null,
-          emoji: event.activityEmoji ?? null,
-          agentId: null,
-          subagents: 0,
-          busy: event.busy
-        }
-      })
-      if (event.activityCode === 'needs_approval') {
-        this.setStatus(event.accountId, 'attention', event.activityText ?? undefined)
-      }
-      return
-    }
-
-    if (event.type === 'stream') {
-      const convId = event.conversationId ?? event.accountId
-      if (!event.done) {
-        this.emit({
-          type: 'typing',
-          conversationId: convId,
-          accountId: event.accountId,
-          isTyping: true
-        })
-        if (event.text || event.tools?.length) {
-          this.emit({
-            type: 'message_delta',
-            messageId: event.messageId,
-            conversationId: convId,
-            accountId: event.accountId,
-            text: event.text,
-            tools: event.tools
-          })
-        }
-      } else {
-        this.emit({
-          type: 'typing',
-          conversationId: convId,
-          accountId: event.accountId,
-          isTyping: false
-        })
+  private handleMainEvent(event: AntigravityTurnEvent): void {
+    if (event.type !== 'login') {
+      const turn = this.pendingTurns.get(event.accountId)
+      if (!turn || event.messageId !== turn.id) return
+      if (event.type === 'activity') {
         this.emit({
           type: 'activity',
           accountId: event.accountId,
           activity: {
-            code: 'idle',
-            text: null,
-            emoji: null,
+            code: event.activityCode,
+            text: event.activityText ?? null,
+            emoji: event.activityEmoji ?? null,
             agentId: null,
             subagents: 0,
-            busy: false
+            busy: event.busy
           }
         })
-        this.setStatus(event.accountId, 'online')
-        if (event.text || event.tools?.length) {
-          this.emit({
-            type: 'message',
-            message: {
-              id: event.messageId,
-              conversationId: convId,
-              accountId: event.accountId,
-              text: event.text,
-              createdAt: Date.now(),
-              tools: event.tools
-            }
-          })
+        if (event.activityCode === 'needs_approval') {
+          turn.waiting = true
+          this.setStatus(event.accountId, 'attention', event.activityText ?? undefined)
+        } else if (event.busy) {
+          turn.waiting = false
+          if (this.getStatus(event.accountId) !== 'busy') this.setStatus(event.accountId, 'busy')
         }
+        return
+      }
+
+      this.acceptTurn(turn)
+      if (event.error) {
+        const failure = this.sendError(event.error.status, event.error.message)
+        this.rejectPendingTurn(event.accountId, failure)
+        this.emitIdle(event.accountId)
+        this.setStatus(event.accountId, statusAfterSendFailure(failure), failure.message)
+        return
+      }
+
+      const hasReply = Boolean(event.text || event.tools?.length)
+      const replyId = `agy_reply_${turn.id}`
+      if (event.waitingForApproval) turn.waiting = true
+      this.emit({
+        type: 'typing',
+        sessionId: event.sessionId,
+        conversationId: turn.conversationId,
+        accountId: event.accountId,
+        isTyping: !event.done && !turn.waiting
+      })
+      if (!event.done && !turn.waiting && hasReply) {
+        this.emit({
+          type: 'message_delta',
+          sessionId: event.sessionId,
+          messageId: replyId,
+          conversationId: turn.conversationId,
+          accountId: event.accountId,
+          text: event.text,
+          tools: event.tools
+        })
+      }
+      if (event.waitingForApproval) {
+        this.setStatus(event.accountId, 'attention')
+        turn.resolve({ hasReply, sessionId: event.sessionId })
+      } else if (event.done) {
+        this.clearTurn(event.accountId, turn)
+        this.emitIdle(event.accountId)
+        this.setStatus(event.accountId, 'online')
+        turn.resolve({ hasReply, sessionId: event.sessionId })
+      }
+      if ((event.done || turn.waiting) && hasReply) {
+        this.emit({
+          type: 'message',
+          message: {
+            id: replyId,
+            sessionId: event.sessionId,
+            conversationId: turn.conversationId,
+            accountId: event.accountId,
+            text: event.text,
+            createdAt: Date.now(),
+            tools: event.tools
+          }
+        })
       }
       return
     }
 
-    if (event.type !== 'login') return
     if (event.signedIn) {
       this.emit({
         type: 'login',
@@ -137,6 +160,7 @@ export class AntigravityAdapter implements PlatformAdapter {
       return
     }
 
+    this.rejectPendingTurn(event.accountId, new AdapterError('not-connected', 'Signed out'))
     this.emit({
       type: 'login',
       accountId: event.accountId,
@@ -144,6 +168,37 @@ export class AntigravityAdapter implements PlatformAdapter {
       windowClosed: event.windowClosed
     })
     this.setStatus(event.accountId, 'offline')
+  }
+
+  private acceptTurn(turn: PendingTurn): void {
+    if (turn.acceptedAt !== undefined) return
+    turn.acceptedAt = Date.now()
+    turn.onAccepted?.()
+  }
+
+  private sendError(status: number, message: string): AdapterError {
+    return new AdapterError(status === 401 || status === 403 ? 'not-connected' : 'network', message)
+  }
+
+  private clearTurn(accountId: string, turn: PendingTurn): void {
+    if (this.pendingTurns.get(accountId) === turn) this.pendingTurns.delete(accountId)
+    turn.cleanupAbort?.()
+  }
+
+  private rejectPendingTurn(accountId: string, error: AdapterError): void {
+    const turn = this.pendingTurns.get(accountId)
+    if (!turn) return
+    this.clearTurn(accountId, turn)
+    this.emit({ type: 'typing', conversationId: turn.conversationId, accountId, isTyping: false })
+    turn.reject(error)
+  }
+
+  private emitIdle(accountId: string): void {
+    this.emit({
+      type: 'activity',
+      accountId,
+      activity: { code: 'idle', text: null, emoji: null, agentId: null, subagents: 0, busy: false }
+    })
   }
 
   private emit(event: AdapterEvent): void {
@@ -199,6 +254,7 @@ export class AntigravityAdapter implements PlatformAdapter {
   }
 
   async disconnect(accountId: string): Promise<void> {
+    this.rejectPendingTurn(accountId, new AdapterError('not-connected', 'Disconnected'))
     const bridge = getBotHubBridge()?.antigravity
     await bridge?.cancelRun(accountId).catch(() => undefined)
     this.setStatus(accountId, 'offline')
@@ -226,6 +282,7 @@ export class AntigravityAdapter implements PlatformAdapter {
   }
 
   async cancelLogin(accountId: string): Promise<void> {
+    this.rejectPendingTurn(accountId, new AdapterError('not-connected', 'Login cancelled'))
     const bridge = getBotHubBridge()?.antigravity
     await bridge?.cancelLogin(accountId).catch(() => undefined)
     this.accounts.delete(accountId)
@@ -238,39 +295,83 @@ export class AntigravityAdapter implements PlatformAdapter {
     if (!bridge) {
       throw new AdapterError('not-connected', 'Antigravity IPC unavailable')
     }
+    if (message.signal?.aborted) {
+      throw new AdapterError('network', 'Aborted')
+    }
 
-    const clientMessageId = createId('agy_msg')
-    this.setStatus(message.accountId, 'busy')
-    try {
-      const res = await bridge.sendMessage({
-        accountId: message.accountId,
-        conversationId: message.conversationId,
-        sessionId: message.sessionId,
-        text: message.text,
-        clientMessageId
-      })
-      if (!res.ok) {
-        const err = new AdapterError(
-          res.status === 401 || res.status === 403 ? 'not-connected' : 'network',
-          res.message || `Antigravity send failed (${res.status})`
-        )
-        const nextStatus = statusAfterSendFailure(err)
-        this.setStatus(message.accountId, nextStatus, err.message)
-        throw err
+    const { accountId, signal } = message
+    this.rejectPendingTurn(accountId, new AdapterError('network', 'Superseded by new message'))
+
+    const id = createId('agy_msg')
+    let resolveTurn!: PendingTurn['resolve']
+    let rejectTurn!: PendingTurn['reject']
+    const completion = new Promise<TurnOutcome>((resolve, reject) => {
+      resolveTurn = resolve
+      rejectTurn = reject
+    })
+    let rejectInterrupted!: PendingTurn['reject']
+    const interrupted = new Promise<never>((_, reject) => { rejectInterrupted = reject })
+    // Cancellation can arrive before IPC acknowledges the send.
+    void completion.catch(() => undefined)
+    void interrupted.catch(() => undefined)
+    const turn: PendingTurn = {
+      id,
+      conversationId: message.conversationId,
+      waiting: false,
+      onAccepted: message.onAccepted,
+      resolve: resolveTurn,
+      reject: (error) => {
+        rejectTurn(error)
+        rejectInterrupted(error)
       }
-      message.onAccepted?.()
+    }
+    this.pendingTurns.set(accountId, turn)
+
+    const onAbort = () => {
+      if (this.pendingTurns.get(accountId) !== turn) return
+      this.rejectPendingTurn(accountId, new AdapterError('network', 'Aborted'))
+      void bridge.cancelRun(accountId).catch(() => undefined)
+      this.emitIdle(accountId)
+      this.setStatus(accountId, 'online')
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+      turn.cleanupAbort = () => signal.removeEventListener('abort', onAbort)
+    }
+
+    try {
+      this.setStatus(accountId, 'busy')
+      signal?.throwIfAborted()
+      const response = await Promise.race([
+        bridge.sendMessage({
+          accountId,
+          conversationId: message.conversationId,
+          sessionId: message.sessionId,
+          text: message.text,
+          clientMessageId: id
+        }),
+        interrupted
+      ])
+      if (!response.ok) throw this.sendError(response.status, response.message)
+      if (response.messageId !== id) throw new AdapterError('network', 'Antigravity acknowledged a different message')
+      this.acceptTurn(turn)
+
+      const outcome = await completion
       return {
-        messageId: clientMessageId,
-        acceptedAt: Date.now(),
-        sessionId: res.cascadeId
+        messageId: id,
+        acceptedAt: turn.acceptedAt ?? Date.now(),
+        sessionId: response.cascadeId || outcome.sessionId,
+        ...(outcome.hasReply ? {} : { noReply: true })
       }
     } catch (error) {
-      const err =
-        error instanceof AdapterError
-          ? error
-          : new AdapterError('network', error instanceof Error ? error.message : String(error))
-      this.setStatus(message.accountId, statusAfterSendFailure(err), err.message)
-      throw err
+      const detail = error instanceof Error ? error.message : String(error)
+      const failure = error instanceof AdapterError ? error : new AdapterError('network', detail)
+      if (this.pendingTurns.get(accountId) === turn) {
+        this.rejectPendingTurn(accountId, failure)
+        this.emitIdle(accountId)
+        this.setStatus(accountId, statusAfterSendFailure(failure), failure.message)
+      }
+      throw failure
     }
   }
 

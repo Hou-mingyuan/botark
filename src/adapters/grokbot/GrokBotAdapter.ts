@@ -1,6 +1,7 @@
 import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
-import type { GrokRpcRequest, GrokRpcResponse } from '@shared/ipc'
+import { decodeTranscriptBody, parseGrokTranscriptEntry } from '../../main/grok/grokTranscriptDecoder'
+import { grokRpc, type GrokRequest } from './grokRequests'
 import { GrokConnectError } from './connectClient'
 import { grokApprovalRpcRequest, type GrokApprovalKind } from './approvals'
 import { clearGrokAuth, getGrokAuth, setGrokAuth } from './tokenStore'
@@ -69,76 +70,39 @@ export function extractAgents(payload: unknown): GrokAgentSummary[] {
   return (list as Record<string, unknown>[]).map(mapAgent).filter((a) => a.id)
 }
 
-function decodeEntryBody(raw: Record<string, unknown>): Record<string, unknown> {
-  const body = raw['body']
-  if (typeof body === 'string' && body.length > 0) {
-    try {
-      const json = atob(body)
-      const parsed = JSON.parse(json) as Record<string, unknown>
-      return { ...raw, ...parsed }
-    } catch {
-      return raw
-    }
-  }
-  return raw
+type GrokReplyRow = Pick<IncomingMessage, 'id' | 'text' | 'widgets' | 'richWidgets' | 'media' | 'tools'> & {
+  role: string
+  clientNonce?: string
+  requestId?: string
+  isStreaming?: boolean
 }
 
-function entryText(e: Record<string, unknown>): string {
-  const msg = e['message'] as Record<string, unknown> | undefined
-  const widget = msg?.['widget'] as Record<string, unknown> | undefined
-  const text =
-    (typeof e['text'] === 'string' && e['text']) ||
-    (typeof e['content'] === 'string' && e['content']) ||
-    (typeof msg?.['text'] === 'string' && (msg['text'] as string)) ||
-    (typeof msg?.['content'] === 'string' && (msg['content'] as string)) ||
-    (typeof widget?.['prompt'] === 'string' && (widget['prompt'] as string)) ||
-    (typeof widget?.['title'] === 'string' && (widget['title'] as string)) ||
-    ''
-  return typeof text === 'string' ? text.trim() : ''
+function findTranscriptReply(payload: unknown, afterMessageId?: string): GrokReplyRow | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const page = payload as Record<string, unknown>
+  const rows: GrokReplyRow[] = Array.isArray(page['hydrated'])
+    ? page['hydrated'].filter((row): row is GrokReplyRow => Boolean(row && typeof row.id === 'string' && typeof row.text === 'string'))
+    : (Array.isArray(page['entries']) ? page['entries'] : Array.isArray(page['items']) ? page['items'] : [])
+      .flatMap((row) => {
+        const item = parseGrokTranscriptEntry(row, '')
+        return item ? [{
+          id: item.entryId, text: item.text, role: item.role, clientNonce: item.clientNonce, requestId: item.requestId,
+          isStreaming: item.isStreaming, widgets: item.widgets, richWidgets: item.richWidgets, media: item.media
+        }] : []
+      })
+  const anchor = afterMessageId ? rows.findIndex((row) => row.role === 'user' &&
+    (row.id === afterMessageId || row.clientNonce === afterMessageId)) : -1
+  if (afterMessageId && anchor === -1) return undefined
+  const requestId = rows[anchor]?.requestId
+  const following = rows.slice(anchor + 1)
+  const nextPrompt = anchor >= 0 ? following.findIndex((row) => row.role === 'user') : -1
+  return following.findLast((row, index) => (row.role === 'assistant' || row.role === 'bot') && !row.isStreaming &&
+    (requestId && row.requestId ? row.requestId === requestId : nextPrompt < 0 || index < nextPrompt) &&
+    Boolean(row.text.trim() || row.widgets?.length || row.richWidgets?.length || row.media?.length))
 }
 
-/**
- * Newest assistant text in a transcript page. With `afterMessageId`, only
- * entries newer than that user message count, and the message itself must
- * be on the page; otherwise the previous turn's answer was returned as the
- * reply to the new message.
- */
 export function extractReplyText(entries: unknown, afterMessageId?: string): string {
-  if (!entries || typeof entries !== 'object') return ''
-  const root = entries as Record<string, unknown>
-  const list = (
-    Array.isArray(root['entries'])
-      ? root['entries']
-      : Array.isArray(root['items'])
-        ? root['items']
-        : []
-  ) as Record<string, unknown>[]
-  let candidate = ''
-  for (let i = list.length - 1; i >= 0; i--) {
-    const e = decodeEntryBody(list[i]!)
-    const id = String(e['id'] ?? e['message_id'] ?? e['messageId'] ?? e['clientNonce'] ?? '')
-    if (
-      afterMessageId &&
-      (id === afterMessageId || String(e['clientNonce'] ?? '') === afterMessageId)
-    ) {
-      return candidate
-    }
-    if (candidate) continue
-    const role = String(e['role'] ?? '')
-    const kind = String(e['kind'] ?? e['entryKind'] ?? e['type'] ?? '')
-    if (/^user$/i.test(role) || /^user-attachment$/i.test(kind) || /^event$/i.test(kind)) continue
-    const text = entryText(e)
-    if (!text) continue
-    if (
-      /assistant|bot|message/i.test(role) ||
-      /assistant|message|send-message|bot/i.test(kind) ||
-      role === ''
-    ) {
-      if (!afterMessageId) return text
-      candidate = text
-    }
-  }
-  return ''
+  return findTranscriptReply(entries, afterMessageId)?.text.trim() ?? ''
 }
 
 function maxUpdatedSeq(entries: unknown): string {
@@ -146,7 +110,9 @@ function maxUpdatedSeq(entries: unknown): string {
   const root = entries as Record<string, unknown>
   const list = (Array.isArray(root['entries']) ? root['entries'] : []) as Record<string, unknown>[]
   let max = 0n
-  for (const e of list) {
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue
+    const e = decodeTranscriptBody(raw)
     for (const key of ['updatedSeq', 'updated_seq', 'seq', 'currentUpdatedSeq'] as const) {
       const v = e[key]
       if (v == null) continue
@@ -158,7 +124,7 @@ function maxUpdatedSeq(entries: unknown): string {
       }
     }
   }
-  const top = root['updatedSeq'] ?? root['updated_seq']
+  const top = root['currentUpdatedSeq'] ?? root['current_updated_seq'] ?? root['updatedSeq'] ?? root['updated_seq']
   if (top != null) {
     try {
       const n = BigInt(String(top))
@@ -187,12 +153,12 @@ function mapRawApprovalToMuseApproval(raw: Record<string, unknown>): MuseApprova
   }
 }
 
-async function invokeGrokRpc(request: GrokRpcRequest): Promise<unknown> {
+async function invokeGrokRpc(request: GrokRequest, signal?: AbortSignal): Promise<unknown> {
   const bridge = typeof window !== 'undefined' ? window.electron?.grok : undefined
   if (!bridge?.rpc) {
     throw new AdapterError('not-connected', 'Grok IPC unavailable (Electron main required)')
   }
-  const res = (await bridge.rpc(request)) as GrokRpcResponse
+  const res = await grokRpc(bridge, request, signal)
   if (!res.ok) {
     throw new GrokConnectError(res.status, res.body ?? res.message, res.code)
   }
@@ -211,9 +177,26 @@ export class GrokBotAdapter implements PlatformAdapter {
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly agentsByAccount = new Map<string, GrokAgentSummary[]>()
+  private readonly rosterRequests = new Map<string, Promise<GrokAgentSummary[]>>()
   private readonly pendingApprovals = new Map<string, MuseApproval[]>()
-  private readonly agentForConversation = new Map<string, string>()
+  private readonly agentForConversation = new Map<string, Map<string, string>>()
   private mainEventWired = false
+
+  private getConvAgentMap(accountId: string): Map<string, string> {
+    let map = this.agentForConversation.get(accountId)
+    if (!map) {
+      map = new Map<string, string>()
+      this.agentForConversation.set(accountId, map)
+    }
+    return map
+  }
+
+  private getBoundAgentId(accountId: string, conversationId: string): string | undefined {
+    return (
+      this.agentForConversation.get(accountId)?.get(conversationId) ??
+      this.agentForConversation.get('*')?.get(conversationId)
+    )
+  }
 
   private ensureMainEventWired(): void {
     if (this.mainEventWired) return
@@ -238,6 +221,10 @@ export class GrokBotAdapter implements PlatformAdapter {
             displayName: ev.accountSlot
           })
         } else {
+          clearGrokAuth(ev.accountId)
+          this.rosterRequests.delete(ev.accountId)
+          this.agentsByAccount.delete(ev.accountId)
+          this.pendingApprovals.delete(ev.accountId)
           this.setStatus(
             ev.accountId,
             'offline',
@@ -250,13 +237,33 @@ export class GrokBotAdapter implements PlatformAdapter {
             windowClosed: ev.windowClosed
           })
         }
+      } else if (ev.type === 'stream') {
+        if (ev.done) {
+          if (this.getStatus(ev.accountId) !== 'online') {
+            this.setStatus(ev.accountId, 'online')
+          }
+        } else if (this.getStatus(ev.accountId) === 'offline') {
+          this.setStatus(ev.accountId, 'busy')
+        }
+      } else if (ev.type === 'activity') {
+        if (!ev.busy && this.getStatus(ev.accountId) !== 'online') {
+          this.setStatus(ev.accountId, 'online')
+        } else if (ev.busy && this.getStatus(ev.accountId) === 'offline') {
+          this.setStatus(ev.accountId, 'busy')
+        }
       } else if (ev.type === 'approvals') {
         const list = (Array.isArray(ev.pending) ? ev.pending : [])
           .filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === 'object')
           .map(mapRawApprovalToMuseApproval)
         this.pendingApprovals.set(ev.accountId, list)
+        if (this.getStatus(ev.accountId) === 'offline' && list.length > 0) {
+          this.setStatus(ev.accountId, 'attention')
+        }
         this.emit({ type: 'approvals', accountId: ev.accountId, pending: list })
       } else if (ev.type === 'roster_changed') {
+        if (this.getStatus(ev.accountId) === 'offline') {
+          this.setStatus(ev.accountId, 'online')
+        }
         void this.refreshAgents(ev.accountId).catch(() => undefined)
       }
     })
@@ -290,6 +297,13 @@ export class GrokBotAdapter implements PlatformAdapter {
 
   setAuth(session: GrokAuthSession): void {
     this.ensureMainEventWired()
+    const previous = getGrokAuth(session.accountId)
+    if (previous && (previous.accountSlot !== session.accountSlot || previous.teamId !== session.teamId)) {
+      this.rosterRequests.delete(session.accountId)
+      this.agentsByAccount.delete(session.accountId)
+      this.agentForConversation.delete(session.accountId)
+      this.pendingApprovals.delete(session.accountId)
+    }
     setGrokAuth({ ...session, signedIn: true })
     if (!this.accounts.has(session.accountId)) {
       this.accounts.set(session.accountId, {
@@ -304,6 +318,9 @@ export class GrokBotAdapter implements PlatformAdapter {
 
   clearAuth(accountId: string): void {
     clearGrokAuth(accountId)
+    this.rosterRequests.delete(accountId)
+    this.agentsByAccount.delete(accountId)
+    this.agentForConversation.delete(accountId)
     this.pendingApprovals.delete(accountId)
     this.setStatus(accountId, 'offline', 'Signed out')
   }
@@ -416,11 +433,14 @@ export class GrokBotAdapter implements PlatformAdapter {
   private async syncWatchTargets(accountId: string): Promise<void> {
     const agents = this.agentsByAccount.get(accountId) ?? []
     const convMap: Record<string, string[]> = {}
-    for (const [convId, agentId] of this.agentForConversation.entries()) {
-      if (!agentId || !convId) continue
-      const list = convMap[agentId] ?? []
-      if (!list.includes(convId)) list.push(convId)
-      convMap[agentId] = list
+    const accountConvs = this.agentForConversation.get(accountId)
+    if (accountConvs) {
+      for (const [convId, agentId] of accountConvs.entries()) {
+        if (!agentId || !convId) continue
+        const list = convMap[agentId] ?? []
+        if (!list.includes(convId)) list.push(convId)
+        convMap[agentId] = list
+      }
     }
     try {
       const res = (await invokeGrokRpc({
@@ -439,17 +459,25 @@ export class GrokBotAdapter implements PlatformAdapter {
     }
   }
 
-  async refreshAgents(accountId: string): Promise<GrokAgentSummary[]> {
+  refreshAgents(accountId: string): Promise<GrokAgentSummary[]> {
     this.requireAuth(accountId)
-    const payload = await invokeGrokRpc({
+    const pending = this.rosterRequests.get(accountId)
+    if (pending) return pending
+    const request = invokeGrokRpc({
       accountId,
       op: 'listAgents',
       includeTeamAgents: true,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+    }).then((payload) => {
+      const agents = extractAgents(payload)
+      if (this.rosterRequests.get(accountId) !== request) return []
+      this.agentsByAccount.set(accountId, agents)
+      return agents
+    }).finally(() => {
+      if (this.rosterRequests.get(accountId) === request) this.rosterRequests.delete(accountId)
     })
-    const agents = extractAgents(payload)
-    this.agentsByAccount.set(accountId, agents)
-    return agents
+    this.rosterRequests.set(accountId, request)
+    return request
   }
 
   listCachedAgents(accountId: string): GrokAgentSummary[] {
@@ -457,22 +485,49 @@ export class GrokBotAdapter implements PlatformAdapter {
   }
 
   bindConversationAgent(conversationId: string, agentId: string, accountId?: string): void {
-    this.agentForConversation.set(conversationId, agentId)
+    if (conversationId.startsWith('room-turn-')) return
+    this.getConvAgentMap(accountId || '*').set(conversationId, agentId)
     if (accountId && getGrokAuth(accountId)?.signedIn) {
       void this.syncWatchTargets(accountId)
     }
   }
 
   async sendMessage(message: OutgoingMessage): Promise<SendReceipt> {
+    this.ensureMainEventWired()
+    message.signal?.throwIfAborted()
+
+    if (!getGrokAuth(message.accountId)?.signedIn) {
+      try {
+        const bridge = typeof window !== 'undefined' ? window.electron : undefined
+        const session = await bridge?.grok?.getSession?.(message.accountId)
+        if (session?.signedIn) {
+          this.setAuth({
+            accountId: message.accountId,
+            signedIn: true,
+            accountSlot: session.accountSlot,
+            teamId: session.teamId,
+            machineId: session.machineId
+          })
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
     const auth = this.requireAuth(message.accountId)
 
     let agents = this.agentsByAccount.get(message.accountId)
-    if (!agents?.length) agents = await this.refreshAgents(message.accountId)
-    const agentId = this.agentForConversation.get(message.conversationId) ?? agents[0]?.id
+    if (!agents?.length) {
+      agents = await raceWithAbort(this.refreshAgents(message.accountId), message.signal)
+    }
+    const agentId =
+      message.agentId ?? this.getBoundAgentId(message.accountId, message.conversationId) ?? agents[0]?.id
     if (!agentId) throw new AdapterError('unknown-account', 'No Grok Bot agents on this account.')
 
-    this.agentForConversation.set(message.conversationId, agentId)
-    void this.syncWatchTargets(message.accountId)
+    if (!message.conversationId.startsWith('room-turn-')) {
+      this.getConvAgentMap(message.accountId).set(message.conversationId, agentId)
+      void this.syncWatchTargets(message.accountId)
+    }
 
     const messageId = createId('tNu')
     const sessionId = message.sessionId ?? ''
@@ -486,169 +541,102 @@ export class GrokBotAdapter implements PlatformAdapter {
       isTyping: true
     })
 
+    const requestId = createId('grok_send')
+    const controller = new AbortController()
+    const signal = message.signal ? AbortSignal.any([message.signal, controller.signal]) : controller.signal
+    const call = (request: GrokRequest) => invokeGrokRpc({ ...request, requestId }, signal)
+    const sentAtMs = Date.now()
     try {
       let afterSeq = '0'
       try {
-        const hist = await invokeGrokRpc({
-          accountId: message.accountId,
-          timeZone,
-          op: 'listTranscriptEntries',
-          agentId,
-          sessionId,
-          limit: 5
-        })
-        afterSeq = maxUpdatedSeq(hist)
-      } catch {
-        /* start from 0 */
-      }
-
-      const uploadableAttachments = (message.attachments ?? [])
-        .filter((a): a is typeof a & { dataBase64: string } => Boolean(a.dataBase64))
-        .map((a) => ({
-          name: a.name,
-          mimeType: a.mimeType,
-          dataBase64: a.dataBase64,
-          size: a.size
+        afterSeq = maxUpdatedSeq(await call({
+          accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId,
+          sessionId, limit: 5, watermarkOnly: true
         }))
+      } catch { signal.throwIfAborted() }
 
-      await invokeGrokRpc({
-        accountId: message.accountId,
-        timeZone,
-        op: 'sendUserMessage',
-        agentId,
-        messageId,
-        text: message.text,
-        sessionId,
-        machineId: auth.machineId,
-        replyToId: message.replyToId,
-        replyQuote: message.replyQuote,
-        ...(uploadableAttachments.length ? { attachments: uploadableAttachments } : {})
+      const attachments = message.attachments?.flatMap((a) => a.dataBase64 ? [{
+        name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64, size: a.size
+      }] : [])
+      await call({
+        accountId: message.accountId, timeZone, op: 'sendUserMessage', agentId, messageId,
+        text: message.text, sessionId, machineId: auth.machineId, sentAtMs,
+        replyToId: message.replyToId, replyQuote: message.replyQuote, attachments
       })
+      const acceptedAt = Date.now()
       message.onAccepted?.()
+      if (sessionId && !message.conversationId.startsWith('room-turn-')) {
+        void invokeGrokRpc({ op: 'ensureWatch', accountId: message.accountId, timeZone,
+          targets: [{ agentId, sessionId, conversationId: message.conversationId }]
+        }).catch(() => undefined)
+      }
 
-      let reply = ''
-      let replyMessageId = ''
-      let replyWidgets: IncomingMessage['widgets']
-      let replyTools: IncomingMessage['tools']
-      let replyMedia: IncomingMessage['media']
-      let multiBubbles: Array<{
-        messageId: string
-        text: string
-        widgets?: IncomingMessage['widgets']
-        tools?: IncomingMessage['tools']
-        media?: IncomingMessage['media']
-      }> = []
+      type Bubble = Pick<GrokReplyRow, 'text' | 'widgets' | 'richWidgets' | 'tools' | 'media'> & { messageId?: string }
+      let bubbles: Bubble[] = []
+      let replyAnchor = messageId
+      const watched = await call({
+        accountId: message.accountId, timeZone, op: 'watchUntilReply', agentId, sessionId,
+        conversationId: message.conversationId, afterUpdatedSeq: afterSeq, afterMessageId: messageId,
+        timeoutMs: 600_000
+      }).catch((error) => {
+        signal.throwIfAborted()
+        if (error instanceof GrokConnectError && (error.code === 'aborted' || error.status === 401 || error.status === 403)) throw error
+        return undefined
+      }) as (Bubble & { messages?: Bubble[]; echoEntryId?: string; turnFailed?: { code?: string; summary?: string } }) | undefined
+      if (watched?.turnFailed) {
+        throw new AdapterError('no-reply', watched.turnFailed.summary || `Turn failed (${watched.turnFailed.code})`)
+      }
+      if (watched?.echoEntryId) replyAnchor = watched.echoEntryId
+      if (Array.isArray(watched?.messages) && watched.messages.length) bubbles = watched.messages
+      else if (watched && (watched.text || watched.widgets?.length || watched.richWidgets?.length || watched.media?.length)) {
+        bubbles = [watched]
+      }
 
-      try {
-        const watched = await invokeGrokRpc({
-          accountId: message.accountId,
-          timeZone,
-          op: 'watchUntilReply',
-          agentId,
-          conversationId: message.conversationId,
-          sessionId,
-          afterUpdatedSeq: afterSeq,
-          afterMessageId: messageId,
-          timeoutMs: 600_000
-        })
-        if (watched && typeof watched === 'object') {
-          const w = watched as Record<string, unknown>
-          const tf = w['turnFailed'] as { code?: string; summary?: string } | undefined
-          if (tf && !w['text'] && !Array.isArray(w['messages'])) {
-            throw new AdapterError('network', tf.summary || `Turn failed (${tf.code})`)
-          }
-          if (Array.isArray(w['messages']) && w['messages'].length > 0) {
-            multiBubbles = w['messages'] as typeof multiBubbles
-          }
-          if (typeof w['text'] === 'string') reply = w['text']
-          else reply = extractReplyText(watched, messageId)
-          if (typeof w['messageId'] === 'string') replyMessageId = w['messageId']
-          if (Array.isArray(w['widgets'])) replyWidgets = w['widgets'] as IncomingMessage['widgets']
-          if (Array.isArray(w['tools'])) replyTools = w['tools'] as IncomingMessage['tools']
-          if (Array.isArray(w['media'])) replyMedia = w['media'] as IncomingMessage['media']
-        }
-      } catch (err) {
-        if (err instanceof AdapterError) throw err
-        // Fallback: brief list poll if Watch unavailable.
-        for (let i = 0; i < 15; i++) {
-          await sleep(1000)
-          try {
-            const hist = await invokeGrokRpc({
-              accountId: message.accountId,
-              timeZone,
-              op: 'listTranscriptEntries',
-              agentId,
-              sessionId,
-              limit: 40
-            })
-            reply = extractReplyText(hist, messageId)
-            if (reply) break
-          } catch {
-            /* keep polling */
-          }
+      for (let attempt = 0; bubbles.length === 0 && attempt < 15; attempt++) {
+        if (attempt > 0) await sleep(1000, signal)
+        try {
+          const history = await call({ accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId, sessionId, limit: 40 })
+          const reply = findTranscriptReply(history, replyAnchor) ??
+            (replyAnchor === messageId ? undefined : findTranscriptReply(history, messageId))
+          if (reply) bubbles = [{
+            messageId: reply.id, text: reply.text, widgets: reply.widgets,
+            richWidgets: reply.richWidgets, media: reply.media, tools: reply.tools
+          }]
+        } catch (error) {
+          signal.throwIfAborted()
+          if (error instanceof GrokConnectError && (error.code === 'aborted' || error.status === 401 || error.status === 403)) throw error
         }
       }
 
-      this.emit({
-        type: 'typing',
-        conversationId: message.conversationId,
-        accountId: message.accountId,
-        isTyping: false
-      })
-
-      if (multiBubbles.length > 0) {
-        for (const b of multiBubbles) {
-          this.emit({
-            type: 'message',
-            message: {
-              id: b.messageId || createId('msg'),
-              conversationId: message.conversationId,
-              accountId: message.accountId,
-              text: b.text,
-              createdAt: Date.now(),
-              ...(b.widgets ? { widgets: b.widgets } : {}),
-              ...(b.tools ? { tools: b.tools } : {}),
-              ...(b.media ? { media: b.media } : {})
-            }
-          })
-        }
-      } else if (reply || replyWidgets?.length || replyMedia?.length) {
+      signal.throwIfAborted()
+      for (const { messageId: replyId, ...bubble } of bubbles) {
         this.emit({
           type: 'message',
           message: {
-            id: replyMessageId || createId('msg'),
-            conversationId: message.conversationId,
-            accountId: message.accountId,
-            text: reply,
-            createdAt: Date.now(),
-            ...(replyWidgets ? { widgets: replyWidgets } : {}),
-            ...(replyTools ? { tools: replyTools } : {}),
-            ...(replyMedia ? { media: replyMedia } : {})
+            ...bubble,
+            id: replyId ? (replyId.startsWith('grok_') ? replyId : `grok_${replyId}`) : createId('msg'),
+            conversationId: message.conversationId, accountId: message.accountId, agentId,
+            sessionId: sessionId || undefined, createdAt: Date.now()
           }
         })
       }
-
       this.setStatus(message.accountId, 'online')
-      const gotReply = Boolean(
-        multiBubbles.length > 0 || reply || replyWidgets?.length || replyMedia?.length
-      )
-      return { messageId, acceptedAt: Date.now(), ...(gotReply ? {} : { noReply: true }) }
+      return { messageId, acceptedAt, ...(bubbles.length ? {} : { noReply: true }) }
     } catch (error) {
-      this.emit({
-        type: 'typing',
-        conversationId: message.conversationId,
-        accountId: message.accountId,
-        isTyping: false
-      })
-      const detail =
-        error instanceof GrokConnectError
-          ? error.message
-          : error instanceof Error
-            ? error.message
-            : String(error)
+      if (message.signal?.aborted) {
+        if (getGrokAuth(message.accountId)?.signedIn) this.setStatus(message.accountId, 'online')
+        throw error
+      }
+      if (error instanceof GrokConnectError && error.code === 'aborted') throw error
+      const detail = error instanceof Error ? error.message : String(error)
       const next = statusAfterSendFailure(error)
       this.setStatus(message.accountId, next, next === 'error' ? detail : undefined)
       throw error instanceof AdapterError ? error : new AdapterError('network', detail)
+    } finally {
+      controller.abort()
+      this.emit({
+        type: 'typing', conversationId: message.conversationId, accountId: message.accountId, isTyping: false
+      })
     }
   }
 
@@ -660,10 +648,12 @@ export class GrokBotAdapter implements PlatformAdapter {
     selectedText: string
     optionIndex: number
     sessionId?: string
+    agentId?: string
   }): Promise<void> {
     this.requireAuth(args.accountId)
     const agents = this.agentsByAccount.get(args.accountId) ?? []
-    const agentId = this.agentForConversation.get(args.conversationId) ?? agents[0]?.id
+    const agentId =
+      args.agentId ?? this.getBoundAgentId(args.accountId, args.conversationId) ?? agents[0]?.id
     if (!agentId) throw new AdapterError('unknown-account', 'No Grok Bot agent selected.')
 
     const value = args.widget.optionValues?.[args.optionIndex] ?? args.selectedText
@@ -763,8 +753,39 @@ export class GrokBotAdapter implements PlatformAdapter {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms))
+  if (signal.aborted) return Promise.reject(new AdapterError('network', 'Aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new AdapterError('network', 'Aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new AdapterError('network', 'Aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new AdapterError('network', 'Aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
 }
 
 export function createGrokBotAdapter(): GrokBotAdapter {

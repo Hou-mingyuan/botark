@@ -1,7 +1,10 @@
+import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useState } from 'react'
+import { asObj, str } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { cleanSidebarError, isIncompatibleApiError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -17,14 +20,6 @@ type SharedAgentRow = {
   id: string
   name: string
   state?: string
-}
-
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
-}
-
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : ''
 }
 
 function parseCaps(raw: unknown): Caps {
@@ -62,12 +57,17 @@ function parseList(raw: unknown): SharedAgentRow[] {
   for (const row of list.slice(0, 25)) {
     const o = asObj(row)
     if (!o) continue
-    const id = str(o['shared_agent_id'] || o['sharedAgentId'] || o['id'])
+    const rawId = o['shared_agent_id'] || o['sharedAgentId'] || o['id']
+    if (typeof rawId !== 'string' && typeof rawId !== 'number') continue
+    const id = str(rawId)
     if (!id) continue
+    const rawName = o['display_name'] || o['displayName'] || o['name'] || id
+    const rawState = o['state'] || o['status']
+    const state = typeof rawState === 'string' || typeof rawState === 'number' ? str(rawState) : undefined
     out.push({
       id,
-      name: str(o['display_name'] || o['displayName'] || o['name'] || id),
-      state: str(o['state'] || o['status']) || undefined
+      name: typeof rawName === 'string' || typeof rawName === 'number' ? str(rawName) : '',
+      state: state || undefined
     })
   }
   return out
@@ -80,6 +80,7 @@ function parseList(raw: unknown): SharedAgentRow[] {
  * bootstrap not captured; UI stays honest and never fakes a remote connect.
  */
 export function SharedAgentsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const status = useBotStore((s) => s.accounts[accountId]?.status)
   const [loading, setLoading] = useState(false)
   const [unavailable, setUnavailable] = useState(false)
@@ -99,8 +100,7 @@ export function SharedAgentsSection({ accountId }: { accountId: string }) {
       try {
         capsRaw = await muse.rpc({ accountId, method: 'shared_agents.capabilities', params: {} })
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        if (/404|not.?found|unsupported|unknown.?method|class|retired/i.test(msg)) {
+        if (isIncompatibleApiError(err)) {
           setUnavailable(true)
           setAgents([])
           return
@@ -121,7 +121,7 @@ export function SharedAgentsSection({ accountId }: { accountId: string }) {
         setAgents([])
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
       setUnavailable(true)
     } finally {
       setLoading(false)
@@ -138,7 +138,7 @@ export function SharedAgentsSection({ accountId }: { accountId: string }) {
       count={agents.length || undefined}
       action={<RefreshButton onClick={() => void refresh()} loading={loading} />}
     >
-      {error ? <p className="mb-1 text-[12px] text-status-error-ink">{error}</p> : null}
+      {error ? <p className="mb-1 text-[12px] text-status-error-ink">{desktopNotice(error)}</p> : null}
       {unavailable || agents.length === 0 ? (
         <EmptyLine>{unavailable ? t('Shared Agents unavailable') : t('No shared agent definitions')}</EmptyLine>
       ) : (

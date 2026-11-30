@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Clock,
   Cpu,
@@ -22,23 +23,67 @@ import type {
 import { EmptyLine, Section } from '@/components/info/Section'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { Button } from '@/components/ui/Button'
+import { Select } from '@/components/ui/Select'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { t } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
 
+const HERMES_CUSTOM_MODELS_KEY = 'bothub.hermes.customModels.v1'
+
+const HERMES_COMMON_PRESETS: Array<{ id: string; root?: string }> = [
+  { id: 'hermes-agent', root: '网关默认配置模型' },
+  { id: 'anthropic/claude-sonnet-4', root: 'Anthropic / OpenRouter' },
+  { id: 'openai/gpt-4o', root: 'OpenAI / OpenRouter' },
+  { id: 'google/gemini-2.5-pro', root: 'Google / OpenRouter' },
+  { id: 'deepseek/deepseek-chat', root: 'DeepSeek / OpenRouter' }
+]
+
+function loadSavedHermesModels(): string[] {
+  try {
+    const raw = localStorage.getItem(HERMES_CUSTOM_MODELS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : []
+  } catch {
+    return []
+  }
+}
+
+function persistSavedHermesModel(modelId: string): string[] {
+  const trimmed = modelId.trim()
+  if (!trimmed) return loadSavedHermesModels()
+  const next = [trimmed, ...loadSavedHermesModels().filter((m) => m !== trimmed)].slice(0, 24)
+  try {
+    localStorage.setItem(HERMES_CUSTOM_MODELS_KEY, JSON.stringify(next))
+  } catch {
+    /* ignore */
+  }
+  return next
+}
+
 export function HermesServerSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [status, setStatus] = useState<HermesAuthStatus | null>(null)
   const [models, setModels] = useState<Array<{ id: string; root?: string }>>([])
+  const [customModels, setCustomModels] = useState<string[]>(() => loadSavedHermesModels())
+  const [customInputOpen, setCustomInputOpen] = useState(false)
+  const [customModelDraft, setCustomModelDraft] = useState('')
   const [loading, setLoading] = useState(false)
   const [savingModel, setSavingModel] = useState(false)
   const [error, setError] = useState<string>()
+  const currentAccount = useRef(accountId)
+  currentAccount.current = accountId
+  const latestRead = useRef(0)
+  const modelWrite = useRef<string | undefined>(undefined)
   const connectAccount = useBotStore((s) => s.connectAccount)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
 
   const refresh = useCallback(async () => {
     const hermes = getBridge()?.hermes
     if (!hermes) return
+    const read = ++latestRead.current
     setLoading(true)
     setError(undefined)
     try {
@@ -46,14 +91,15 @@ export function HermesServerSection({ accountId }: { accountId: string }) {
         hermes.authStatus(accountId),
         hermes.rpc({ accountId, op: 'models' }).catch(() => ({ ok: false as const, status: 0, message: '' }))
       ])
+      if (currentAccount.current !== accountId || latestRead.current !== read) return
       setStatus(st)
       if (modelsRes.ok && Array.isArray(modelsRes.data)) {
         setModels(modelsRes.data as Array<{ id: string; root?: string }>)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (currentAccount.current === accountId && latestRead.current === read) setError(cleanSidebarError(err))
     } finally {
-      setLoading(false)
+      if (currentAccount.current === accountId && latestRead.current === read) setLoading(false)
     }
   }, [accountId])
 
@@ -62,25 +108,65 @@ export function HermesServerSection({ accountId }: { accountId: string }) {
   }, [refresh])
 
   const handleModelChange = async (nextModel: string) => {
+    const trimmed = nextModel.trim()
+    if (!trimmed || modelWrite.current) return false
     const hermes = getBridge()?.hermes
-    if (!hermes?.rpc) return
+    if (!hermes?.rpc) return false
+    modelWrite.current = accountId
     setSavingModel(true)
+    setError(undefined)
     try {
-      const res = await hermes.rpc({ accountId, op: 'setModel', model: nextModel })
-      if (res.ok) {
-        setStatus((prev) => (prev ? { ...prev, model: nextModel } : prev))
-      }
+      const res = await hermes.rpc({ accountId, op: 'setModel', model: trimmed })
+      if (!res.ok) throw new Error(res.message)
+      if (currentAccount.current !== accountId) return false
+      const saved = res.data as Pick<HermesAuthStatus, 'model' | 'handle'>
+      latestRead.current++
+      setLoading(false)
+      setStatus((prev) => prev?.accountId === accountId
+        ? { ...prev, ...saved }
+        : { accountId, signedIn: true, ...saved })
+      return true
+    } catch (err) {
+      if (currentAccount.current === accountId) setError(cleanSidebarError(err))
+      return false
     } finally {
+      modelWrite.current = undefined
       setSavingModel(false)
     }
   }
+
+  const handleSaveCustomModel = async () => {
+    const trimmed = customModelDraft.trim()
+    if (!trimmed) return
+    if (!(await handleModelChange(trimmed))) return
+    setCustomModels(persistSavedHermesModel(trimmed))
+    setCustomModelDraft('')
+    setCustomInputOpen(false)
+  }
+
+  const mergedModelOptions = (() => {
+    const map = new Map<string, { id: string; root?: string }>()
+    for (const m of models) {
+      if (m.id) map.set(m.id, m)
+    }
+    if (status?.model && !map.has(status.model)) {
+      map.set(status.model, { id: status.model, root: desktopCopy("当前选定模型", "Current Selected Model") })
+    }
+    for (const cm of customModels) {
+      if (!map.has(cm)) map.set(cm, { id: cm, root: desktopCopy("自定义模型", "Custom Model") })
+    }
+    for (const preset of HERMES_COMMON_PRESETS) {
+      if (!map.has(preset.id)) map.set(preset.id, { ...preset, root: desktopNotice(preset.root) })
+    }
+    return [...map.values()]
+  })()
 
   return (
     <Section
       title={t('Hermes Gateway')}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-[12px]">
           <span className="flex min-w-0 items-center gap-1.5 text-ink-secondary">
@@ -96,25 +182,51 @@ export function HermesServerSection({ accountId }: { accountId: string }) {
           )}
         </div>
 
-        {models.length > 0 && (
-          <div className="flex items-center gap-2">
-            <label className="flex shrink-0 items-center gap-1 text-[11.5px] text-ink-secondary">
-              <Cpu className="size-3" aria-hidden />
-              {t('Model')}
-            </label>
-            <select
-              value={status?.model || models[0]?.id || 'hermes-agent'}
-              disabled={savingModel}
-              onChange={(e) => void handleModelChange(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent-600"
-            >
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.id}
-                  {m.root && m.root !== m.id ? ` → ${m.root}` : ''}
-                </option>
-              ))}
-            </select>
+        <div className="flex items-center gap-1.5">
+          <span className="flex shrink-0 items-center gap-1 text-[11.5px] text-ink-secondary">
+            <Cpu className="size-3" aria-hidden />
+            {t('Model')}
+          </span>
+          <Select
+            size="xs"
+            variant="pill"
+            disabled={savingModel}
+            value={status?.model || models[0]?.id || 'hermes-agent'}
+            onValueChange={(next) => void handleModelChange(next)}
+            className="min-w-0 flex-1 font-mono"
+            options={mergedModelOptions.map((m) => ({
+              value: m.id,
+              label: m.id,
+              description: m.root && m.root !== m.id ? m.root : undefined
+            }))}
+          />
+          <button
+            type="button"
+            onClick={() => setCustomInputOpen((v) => !v)}
+            className="shrink-0 rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+            title={desktopCopy("输入任意自定义模型 ID", "Enter any custom model ID")}
+          >
+            {customInputOpen ? desktopCopy("收起", "Collapse") : desktopCopy("+ 自定义", "+ Custom")}
+          </button>
+        </div>
+
+        {customInputOpen && (
+          <div className="flex items-center gap-1.5">
+            <input
+              value={customModelDraft}
+              onChange={(e) => setCustomModelDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleSaveCustomModel()
+              }}
+              placeholder={desktopCopy("如 anthropic/claude-opus-4 或 qwen3:32b", "e.g. anthropic/claude-opus-4 or qwen3:32b")}
+              className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-canvas px-2.5 font-mono text-[11.5px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+            />
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={savingModel || !customModelDraft.trim()}
+              onClick={() => void handleSaveCustomModel()}
+            >{desktopCopy("应用", "Apply")}</Button>
           </div>
         )}
 
@@ -149,6 +261,7 @@ export function HermesSessionsSection({
   accountId: string
   botId: string
 }) {
+  useDesktopLocale()
   const [sessions, setSessions] = useState<HermesSessionSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
@@ -172,7 +285,7 @@ export function HermesSessionsSection({
       }
       setSessions(Array.isArray(res.data) ? (res.data as HermesSessionSummary[]) : [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
@@ -200,7 +313,7 @@ export function HermesSessionsSection({
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => void startNewHermesSession(botId).then(() => refresh())}
+            onClick={() => void startNewHermesSession(botId).then((created) => { if (created) void refresh() })}
           >
             <MessageSquarePlus className="size-3.5" aria-hidden />
           </Button>
@@ -208,7 +321,7 @@ export function HermesSessionsSection({
         </div>
       }
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       {sessions.length === 0 ? (
         <EmptyLine>{t('No saved sessions yet')}</EmptyLine>
       ) : (
@@ -359,6 +472,7 @@ export function HermesJobsSection({ accountId }: { accountId: string }) {
 }
 
 export function HermesSkillsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [skills, setSkills] = useState<HermesSkillItem[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
@@ -373,7 +487,7 @@ export function HermesSkillsSection({ accountId }: { accountId: string }) {
       if (!res.ok) throw new Error(res.message)
       setSkills(Array.isArray(res.data) ? (res.data as HermesSkillItem[]) : [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
@@ -389,7 +503,7 @@ export function HermesSkillsSection({ accountId }: { accountId: string }) {
       count={skills.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       {skills.length === 0 ? (
         <EmptyLine>{t('No installed skills')}</EmptyLine>
       ) : (
@@ -421,6 +535,7 @@ export function HermesSkillsSection({ accountId }: { accountId: string }) {
 }
 
 export function HermesToolsetsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [toolsets, setToolsets] = useState<HermesToolsetItem[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
@@ -435,7 +550,7 @@ export function HermesToolsetsSection({ accountId }: { accountId: string }) {
       if (!res.ok) throw new Error(res.message)
       setToolsets(Array.isArray(res.data) ? (res.data as HermesToolsetItem[]) : [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
@@ -451,7 +566,7 @@ export function HermesToolsetsSection({ accountId }: { accountId: string }) {
       count={toolsets.filter((ts) => ts.enabled).length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       {toolsets.length === 0 ? (
         <EmptyLine>{t('No toolsets reported')}</EmptyLine>
       ) : (

@@ -1,3 +1,4 @@
+import type { HarkBrowserPreview } from './harkBrowserPreview'
 /**
  * IPC contract between the renderer (via preload) and the main process.
  * Shared so channel names and payload shapes cannot drift apart.
@@ -9,8 +10,16 @@ export const WEB_VIEW_CHANNELS = {
   resize: 'bothub:web-view:resize',
   detach: 'bothub:web-view:detach',
   destroy: 'bothub:web-view:destroy',
-  clearPartition: 'bothub:web-view:clear-partition'
+  clearPartition: 'bothub:web-view:clear-partition',
+  navigate: 'bothub:web-view:navigate',
+  openInPartition: 'bothub:web-view:open-in-partition'
 } as const
+
+export interface OpenInPartitionRequest {
+  accountId: string
+  url: string
+  title?: string
+}
 
 /** Rectangle in CSS pixels relative to the window's content area. */
 export interface WebViewBounds {
@@ -85,13 +94,17 @@ export const MUSE_CHANNELS = {
   previewWorkspaceFile: 'bothub:muse:files:preview',
   /** Chunked fs.write eager upload → file_ref path. */
   uploadWorkspaceFile: 'bothub:muse:files:upload',
+  /** Fetch Muse virtual avatar & persona identity (identity / peers.avatar / IDENTITY.md). */
+  syncIdentity: 'bothub:muse:identity:sync',
   getProxy: 'bothub:muse:proxy:get',
   setProxy: 'bothub:muse:proxy:set',
+  testProxy: 'bothub:muse:proxy:test',
   listProxyPool: 'bothub:muse:proxy-pool:list',
   importProxyPool: 'bothub:muse:proxy-pool:import',
   removeProxyPoolItem: 'bothub:muse:proxy-pool:remove',
   clearProxyPool: 'bothub:muse:proxy-pool:clear',
-  assignProxyPool: 'bothub:muse:proxy-pool:assign'
+  assignProxyPool: 'bothub:muse:proxy-pool:assign',
+  testProxyPool: 'bothub:muse:proxy-pool:test'
 } as const
 
 export interface MuseEnsureRequest {
@@ -239,6 +252,18 @@ export type MuseRichWidgetView =
       }>
       submitted?: boolean
     }
+  | {
+      kind: 'session_card'
+      widgetId: string
+      cardType: 'browser' | 'computer' | 'vault'
+      title: string
+      subtitle?: string
+      status?: string
+      url?: string
+      taskId?: string
+      previewSha256?: string
+      actionLabel?: string
+    }
 
 export interface MuseOptionWidgetView {
   kind: 'option'
@@ -259,7 +284,7 @@ export interface MuseOptionWidgetView {
 }
 
 
-export type MuseProxyMode = 'direct' | 'http' | 'socks5' | 'socks5h'
+export type MuseProxyMode = 'direct' | 'http' | 'https' | 'socks5' | 'socks5h'
 
 /** Renderer-safe proxy view (password never returned). */
 export interface MuseProxyView {
@@ -287,6 +312,29 @@ export interface MuseProxyPoolItemView {
   username?: string
   hasPassword: boolean
   assignedAccountId?: string
+}
+
+export interface MuseProxyTestResult {
+  ok: boolean
+  /** Round-trip latency in milliseconds when reachable. */
+  latencyMs?: number
+  /** HTTP status received from the probe endpoint. */
+  statusCode?: number
+  /** Detected egress IP when returned by the probe endpoint. */
+  exitIp?: string
+  /** Detected 2-letter country/region code (e.g. US, JP, SG). */
+  country?: string
+  /** Concise error reason when `ok === false`. */
+  error?: string
+  /** Timestamp (epoch ms) when the check finished. */
+  checkedAt: number
+}
+
+export interface MuseIdentityView {
+  displayName?: string
+  emoji?: string
+  avatarDataUrl?: string
+  avatarColor?: string
 }
 
 export type MuseMainEvent =
@@ -332,6 +380,7 @@ export type MuseMainEvent =
   | { type: 'sessions'; accountId: string; sessions: MuseChatSessionView[] }
   | { type: 'files'; accountId: string; files: MuseFileEntryView[] }
   | { type: 'connectors'; accountId: string; connectors: MuseConnectorView[] }
+  | { type: 'identity'; accountId: string; identity: MuseIdentityView }
 
 /** Renderer-safe quota snapshot (no cookies/tokens). */
 export interface MuseQuotaSnapshot {
@@ -868,6 +917,7 @@ export const HARK_CHANNELS = {
 } as const
 
 export type HarkMainEvent =
+  | { type: 'projectHistory'; accountId: string; conversationId: string; subscription: string; messages: unknown[]; browserPreview?: HarkBrowserPreview | null }
   | {
       type: 'login'
       accountId: string
@@ -883,6 +933,7 @@ export type HarkMainEvent =
     }
   | {
       type: 'stream'
+      sessionId: string
       accountId: string
       conversationId?: string
       messageId: string
@@ -894,6 +945,7 @@ export type HarkMainEvent =
     }
   | {
       type: 'activity'
+      sessionId?: string
       accountId: string
       activityCode: string
       activityText?: string
@@ -924,6 +976,11 @@ export type HarkRpcRequest =
   | { accountId: string; op: 'profile' }
   | { accountId: string; op: 'listConversations' }
   | { accountId: string; op: 'mainConversation'; timezone?: string }
+  | { accountId: string; op: 'observeProject'; conversationId: string; subscription: string }
+  | { accountId: string; op: 'leaveProject'; subscription: string }
+  | { accountId: string; op: 'browserPreview'; conversationId?: string }
+  | { accountId: string; op: 'conversationSnapshot'; conversationId: string }
+  | { accountId: string; op: 'createConversation'; title: string; timezone?: string }
   | { accountId: string; op: 'conversationStatus' }
   | {
       accountId: string
@@ -1241,6 +1298,7 @@ export interface HermesApprovalView {
 }
 
 export type HermesMainEvent =
+  | { type: 'accepted'; accountId: string; requestId: string }
   | {
       type: 'login'
       accountId: string
@@ -1305,7 +1363,9 @@ export type HermesRpcRequest =
       accountId: string
       op: 'sendMessage'
       botId?: string
+      requestId?: string
       sessionId?: string
+      sessionKey?: string
       text: string
       model?: string
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>
@@ -1336,7 +1396,7 @@ export interface SecurityStoreAudit {
 
 export interface SecurityAccountAudit {
   accountId: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini'
   partition: string
   transportProtocol: string
   credentialIsolation: string
@@ -1363,12 +1423,208 @@ export interface SecurityVaultStatus {
 
 export interface VaultStatusRequest {
   accountId?: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini'
 }
+
+export const CUE_CHANNELS = {
+  openLogin: 'bothub:cue:open-login',
+  cancelLogin: 'bothub:cue:cancel-login',
+  importCredentials: 'bothub:cue:import-credentials',
+  clearAuth: 'bothub:cue:clear-auth',
+  authStatus: 'bothub:cue:auth-status',
+  getSession: 'bothub:cue:get-session',
+  rpc: 'bothub:cue:rpc',
+  event: 'bothub:cue:event'
+} as const
+
+export interface CueOpenLoginRequest {
+  accountId: string
+  openInBrowser?: boolean
+}
+
+export interface CueImportCredentialsRequest {
+  accountId: string
+  verifyApiKey?: boolean
+  skipVerify?: boolean
+  credential?: string
+  rawInput?: string
+  accessToken?: string
+  refreshToken?: string
+}
+
+export interface CueAttachmentPayload {
+  id?: string
+  name: string
+  mimeType: string
+  size?: number
+  dataBase64: string
+}
+
+export interface CueToolCallPayload {
+  id: string
+  name: string
+  toolType?: string
+  status: 'running' | 'completed' | 'errored'
+  summary?: string
+}
+
+export interface CueMediaPayload {
+  kind: 'image' | 'file'
+  path: string
+  name?: string
+  imageId?: string
+  mimeType?: string
+}
+
+export interface CueAuthStatus {
+  accountId: string
+  signedIn: boolean
+  handle?: string
+  displayName?: string
+  accountSlot?: string
+  deviceId?: string
+  authKind?: 'oauth' | 'api-key' | 'session' | 'mock'
+  hasProxy?: boolean
+  error?: string
+}
+
+export interface CueAuthSessionPayload {
+  accountId: string
+  signedIn: boolean
+  handle?: string
+  displayName?: string
+  accountSlot?: string
+  deviceId?: string
+  authKind?: 'oauth' | 'api-key' | 'session' | 'mock'
+}
+
+export type CueRpcRequest =
+  | { accountId: string; op: 'health'; baseUrl?: string }
+  | { accountId: string; op: 'listAgents'; baseUrl?: string }
+  | { accountId: string; op: 'listTasks'; agentId?: string; baseUrl?: string }
+  | {
+      accountId: string
+      op: 'getHistory'
+      sessionId?: string
+      agentId?: string
+      limit?: number
+      baseUrl?: string
+    }
+  | {
+      accountId: string
+      op: 'sendMessage'
+      agentId?: string
+      sessionId?: string
+      conversationId?: string
+      text: string
+      attachments?: CueAttachmentPayload[]
+      baseUrl?: string
+    }
+  | {
+      accountId: string
+      op: 'stopRun'
+      agentId?: string
+      sessionId?: string
+      requestId?: string
+      baseUrl?: string
+    }
+  | {
+      accountId: string
+      op: 'downloadMedia'
+      url: string
+      name?: string
+      baseUrl?: string
+    }
+  | {
+      accountId: string
+      op: 'watchUntilReply'
+      agentId?: string
+      sessionId?: string
+      conversationId?: string
+      afterMessageId?: string
+      expectedUserText?: string
+      baseUrl?: string
+    }
+  | {
+      accountId: string
+      op: 'approve'
+      approvalId: string
+      decision: string
+      sessionId?: string
+      baseUrl?: string
+    }
+  | { accountId: string; op: 'quota'; baseUrl?: string }
+  | {
+      accountId: string
+      op: 'call'
+      path: string
+      method?: 'GET' | 'POST'
+      body?: unknown
+      baseUrl?: string
+    }
+
+export type CueRpcResponse =
+  | { ok: true; data: unknown }
+  | { ok: false; status: number; code?: string; message: string }
+
+export type CueMainEvent =
+  | {
+      type: 'auth'
+      accountId: string
+      signedIn: boolean
+      handle?: string
+      displayName?: string
+      accountSlot?: string
+      windowClosed?: boolean
+    }
+  | {
+      type: 'roster_changed'
+      accountId: string
+    }
+  | {
+      type: 'activity'
+      accountId: string
+      agentId?: string
+      sessionId?: string
+      activityCode?: string
+      activityText?: string | null
+      busy: boolean
+    }
+  | {
+      type: 'stream'
+      accountId: string
+      agentId?: string
+      conversationId?: string
+      sessionId?: string
+      messageId: string
+      text: string
+      done: boolean
+      tools?: CueToolCallPayload[]
+      media?: CueMediaPayload[]
+    }
+  | {
+      type: 'turn_failed'
+      accountId: string
+      agentId?: string
+      conversationId?: string
+      message: string
+    }
+  | {
+      type: 'approvals'
+      accountId: string
+      pending: Array<Record<string, unknown>>
+    }
+  | {
+      type: 'message_deleted'
+      accountId: string
+      conversationId?: string
+      messageIds: string[]
+    }
 
 export const ANTIGRAVITY_CHANNELS = {
   openLogin: 'bothub:antigravity:open-login',
   cancelLogin: 'bothub:antigravity:cancel-login',
+  importCredentials: 'bothub:antigravity:import-credentials',
   clearAuth: 'bothub:antigravity:clear-auth',
   authStatus: 'bothub:antigravity:auth-status',
   sendMessage: 'bothub:antigravity:send-message',
@@ -1379,6 +1635,11 @@ export const ANTIGRAVITY_CHANNELS = {
 
 export interface AntigravityOpenLoginRequest {
   accountId: string
+}
+
+export interface AntigravityImportCredentialsRequest {
+  accountId: string
+  rawInput: string
 }
 
 export interface AntigravityAuthStatus {
@@ -1463,5 +1724,280 @@ export type AntigravityMainEvent =
       busy: boolean
     }
 
+export const DS_BOT_CHANNELS = {
+  configure: 'bothub:dsbot:configure',
+  detectLocal: 'bothub:dsbot:detect-local',
+  authStatus: 'bothub:dsbot:auth-status',
+  listAccounts: 'bothub:dsbot:list-accounts',
+  clearAuth: 'bothub:dsbot:clear-auth',
+  rpc: 'bothub:dsbot:rpc',
+  event: 'bothub:dsbot:event'
+} as const
+
+export type DsBotTransportMode = 'mcp' | 'channel' | 'relay'
+
+export interface DsBotConfigureRequest {
+  accountId: string
+  mode: DsBotTransportMode
+  /** Display name for this DS Bot team/host instance. */
+  displayName?: string
+  /** MCP mode: `http://127.0.0.1:8797/mcp` or remote URL; Channel mode: DSH Web URL (may include `?token=...`). */
+  endpointUrl?: string
+  /** MCP mode bearer token (`dsb_...`) or Channel mode optional `Cookie` header. */
+  secret?: string
+  /** Relay mode: `dsbot://pair?v=1&...` or browser pairing URL. */
+  pairingUri?: string
+  /** Keep previously stored encrypted credentials when editing displayName / endpoint on same origin. */
+  keepExistingSecret?: boolean
+}
+
+export interface DsBotLocalDetection {
+  mcpReachable: boolean
+  mcpUrl: string
+  mcpPort: number
+  mcpEnabledInConfig: boolean
+  mcpConfigPath?: string
+  channelReachable: boolean
+  channelUrl?: string
+  channelPort?: number
+  dataDir?: string
+}
+
+export interface DsBotAuthStatus {
+  accountId: string
+  signedIn: boolean
+  mode?: DsBotTransportMode
+  baseUrl?: string
+  relayServer?: string
+  hostDeviceId?: string
+  hostName?: string
+  handle?: string
+  displayName?: string
+  version?: string
+  hasSecret?: boolean
+  hasProxy?: boolean
+  botCount?: number
+  groupCount?: number
+  supportsLiveStream?: boolean
+  supportsApprovals?: boolean
+  supportsMemory?: boolean
+  supportsSchedules?: boolean
+  supportsImages?: boolean
+  error?: string
+}
+
+export interface DsBotTargetInfo {
+  /** Prefixed agent id for BotArk routing: `bot:<id>` or `room:<id>`. */
+  id: string
+  /** Raw DS Bot botId or roomId. */
+  rawId: string
+  kind: 'bot' | 'room'
+  name: string
+  role?: string
+  model?: string
+  color?: string
+  avatarShape?: string
+  avatarImage?: string
+  main?: boolean
+  working?: boolean
+  sessionId?: string
+  workDir?: string
+  members?: string[]
+  preview?: string
+  lastAt?: number
+}
+
+export interface DsBotModelInfo {
+  ref: string
+  name: string
+  provider?: string
+  providerName?: string
+}
+
+export interface DsBotApprovalView {
+  id: string
+  botId?: string
+  botName?: string
+  roomId?: string
+  roomName?: string
+  sessionId?: string
+  tool: string
+  reason?: string
+  detail?: string
+  at?: number
+  answerable: boolean
+}
+
+export interface DsBotQuestionView {
+  id: string
+  sessionId: string
+  botId?: string
+  botName?: string
+  question: string
+  detail?: string
+  options?: Array<{ label: string }>
+  multiSelect?: boolean
+  answerable: boolean
+}
+
+export interface DsBotMemoryEntry {
+  scope: string
+  topic?: string
+  text: string
+  pinned?: boolean
+  added?: string
+}
+
+export interface DsBotMemoryView {
+  summary?: string | null
+  entries: DsBotMemoryEntry[]
+  memoryEnabled: boolean
+}
+
+export interface DsBotScheduleItem {
+  id: string
+  sessionId: string
+  title: string
+  prompt: string
+  kind?: string
+  state: string
+  status?: string
+  scheduledAt?: string
+  botId?: string
+  roomId?: string
+  canPause?: boolean
+}
+
+export interface DsBotUsageBucket {
+  input: number
+  cacheRead: number
+  cacheWrite: number
+  output: number
+  calls: number
+}
+
+export interface DsBotUsageSummary {
+  botId: string
+  day: DsBotUsageBucket
+  week: DsBotUsageBucket
+  month: DsBotUsageBucket
+  models: Array<{ key: string; name: string } & DsBotUsageBucket>
+  scanning?: boolean
+}
+
+export interface DsBotHistoryMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  createdAt: number
+  senderName?: string
+  tools?: MuseToolCallView[]
+  media?: MuseMediaPartView[]
+}
+
+export type DsBotMainEvent =
+  | { type: 'accepted'; accountId: string; requestId: string; agentId?: string }
+  | {
+      type: 'login'
+      accountId: string
+      signedIn: true
+      handle?: string
+      displayName?: string
+    }
+  | {
+      type: 'login'
+      accountId: string
+      signedIn: false
+    }
+  | {
+      type: 'roster_changed'
+      accountId: string
+    }
+  | {
+      type: 'stream'
+      accountId: string
+      agentId: string
+      conversationId?: string
+      sessionId?: string
+      requestId?: string
+      messageId: string
+      text: string
+      done: boolean
+      tools?: MuseToolCallView[]
+      media?: MuseMediaPartView[]
+    }
+  | {
+      type: 'activity'
+      accountId: string
+      agentId?: string
+      requestId?: string
+      activityCode: string
+      activityText?: string
+      activityEmoji?: string
+      busy: boolean
+    }
+  | {
+      type: 'approvals'
+      accountId: string
+      pending: DsBotApprovalView[]
+      questions?: DsBotQuestionView[]
+    }
+
+export type DsBotRpcRequest =
+  | { accountId: string; op: 'listTargets' }
+  | { accountId: string; op: 'getState' }
+  | { accountId: string; op: 'listModels' }
+  | { accountId: string; op: 'getHistory'; agentId: string }
+  | {
+      accountId: string
+      op: 'sendMessage'
+      agentId: string
+      botId?: string
+      requestId?: string
+      text: string
+      attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>
+    }
+  | { accountId: string; op: 'stopRun'; agentId?: string; requestId?: string }
+  | { accountId: string; op: 'listWaiting' }
+  | { accountId: string; op: 'decideApproval'; approvalId: string; choice: 'allow' | 'reject' }
+  | { accountId: string; op: 'answerQuestion'; sessionId: string; questionId: string; answer: string }
+  | { accountId: string; op: 'getMemory'; agentId: string }
+  | { accountId: string; op: 'addMemory'; agentId: string; text: string; scope?: string; topic?: string }
+  | { accountId: string; op: 'forgetMemory'; agentId: string; text: string; scope?: string; topic?: string }
+  | { accountId: string; op: 'listSchedules' }
+  | {
+      accountId: string
+      op: 'toggleSchedule'
+      scheduleId: string
+      sessionId: string
+      active: boolean
+    }
+  | { accountId: string; op: 'deleteSchedule'; scheduleId: string; sessionId: string }
+  | { accountId: string; op: 'getUsage'; agentId: string }
+  | { accountId: string; op: 'setBotModel'; agentId: string; model: string }
+  | { accountId: string; op: 'createBot'; name: string; role?: string; model?: string; instructions?: string }
+
+export type DsBotRpcResponse =
+  | { ok: true; data: unknown }
+  | { ok: false; status: number; code?: string; message: string; body?: string }
 
 
+
+
+
+export const GEMINI_CHANNELS = {
+  config: 'bothub:gemini:config',
+  configure: 'bothub:gemini:configure',
+  verifyAndListModels: 'bothub:gemini:verifyAndListModels',
+  listAccounts: 'bothub:gemini:listAccounts',
+  clearAuth: 'bothub:gemini:clearAuth',
+  createSession: 'bothub:gemini:createSession',
+  listSessions: 'bothub:gemini:listSessions',
+  clearHistory: 'bothub:gemini:clearHistory',
+  getHistory: 'bothub:gemini:getHistory',
+  renameSession: 'bothub:gemini:renameSession',
+  deleteSession: 'bothub:gemini:deleteSession',
+  streamChat: 'bothub:gemini:streamChat',
+  cancelChat: 'bothub:gemini:cancelChat',
+  event: 'bothub:gemini:event'
+} as const

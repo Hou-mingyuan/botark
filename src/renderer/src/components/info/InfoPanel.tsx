@@ -1,5 +1,9 @@
-import { useMemo, useState } from 'react'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { GeminiInfoSections } from '@/components/gemini/GeminiInfoSections'
+import { setRoomAdministrator, useRooms } from '@/rooms/roomStore'
+import { useState } from 'react'
 import { Pencil, X } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { ApprovalsSection } from '@/components/muse/ApprovalsSection'
 import { AgentDiagnosticSection } from '@/components/muse/AgentDiagnosticSection'
@@ -46,6 +50,26 @@ import {
   AntigravityConversationsSection,
   AntigravityEnvironmentsSection
 } from '@/components/antigravity/AntigravityInfoSections'
+import {
+  CueAccountAuthSection,
+  CueAgentContactsSection,
+  CueAgentsSection,
+  CueAutomationsSection,
+  CueComputerSection,
+  CueConnectorsSection,
+  CueFilesSection,
+  CueOverviewSection,
+  CueSessionsSection,
+  CueSkillsSection
+} from '@/components/cue/CueInfoSections'
+import {
+  DsBotMemorySection,
+  DsBotQuestionsSection,
+  DsBotSchedulesSection,
+  DsBotServerSection,
+  DsBotTeamRosterSection,
+  DsBotUsageSection
+} from '@/components/dsbot/DsBotInfoSections'
 import { MemorySection } from '@/components/muse/MemorySection'
 import { PermissionsSection } from '@/components/muse/PermissionsSection'
 import { SkillsSection } from '@/components/muse/SkillsSection'
@@ -64,13 +88,12 @@ import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
 import { cn } from '@/lib/cn'
-import { getBotAccounts, getBotStatus } from '@/lib/selectors'
+import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import { AccountList } from './AccountList'
 import { MemoryEditor } from './MemoryEditor'
-import { InspectorProtocolCard } from './SecurityVaultCard'
 import { EmptyLine, Section, SectionsCollapsed } from './Section'
 import {
   getPlatformInspector,
@@ -96,14 +119,13 @@ const STATUS_DOT: Record<string, string> = {
 }
 
 /** Compact header row: avatar (click: appearance editor), name (click: rename), status, platform & protocol badge. */
-function BotHero({ bot }: { bot: Bot }) {
-  const accounts = useBotStore((s) => s.accounts)
+function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
   const renameBot = useBotStore((s) => s.renameBot)
   const typing = useBotStore((s) => s.typing[bot.id] === true)
   const [editing, setEditing] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const inspector = getPlatformInspector(bot.platformId)
-  const status = getBotStatus(bot, accounts)
+  const status = account?.status ?? 'offline'
 
   return (
     <div className="flex items-center gap-3 px-4 pb-3">
@@ -221,7 +243,7 @@ function NotesAndProxyCollapsed({
     <SectionsCollapsed>
       {extraBeforeProxy}
       {bot.activeAccountId && <ProxySection accountId={bot.activeAccountId} />}
-      <Section title={t('Notes')} count={bot.memory.length || undefined}>
+      <Section title={t('Notes')} count={(bot.memory ?? []).length || undefined}>
         <div className="flex flex-col gap-2">
           <MemoryEditor bot={bot} />
           <textarea
@@ -262,17 +284,33 @@ function SignInRequiredSection({
 }
 
 export function InfoPanel() {
-  const bot = useBotStore((s) => s.bots.find((b) => b.id === s.selectedBotId))
-  const accountMap = useBotStore((s) => s.accounts)
-  const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
-  const updateNotes = useBotStore((s) => s.updateNotes)
+  const bot = useBotStore((s) =>
+    s.infoPanelOpen && !s.settingsOpen ? s.bots.find((b) => b.id === s.selectedBotId) : undefined
+  )
   const [requestedTab, setTab] = useState<InspectorTabId>('overview')
 
-  const accounts = useMemo(() => (bot ? getBotAccounts(bot, accountMap) : []), [bot, accountMap])
-  const inspector = bot ? getPlatformInspector(bot.platformId) : null
-  const activeTab = bot ? resolveInspectorTab(bot.platformId, requestedTab) : 'overview'
-  const activeTabLabel =
-    inspector?.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
+  return bot ? <OpenInfoPanel bot={bot} requestedTab={requestedTab} setTab={setTab} /> : null
+}
+
+function OpenInfoPanel({
+  bot,
+  requestedTab,
+  setTab
+}: {
+  bot: Bot
+  requestedTab: InspectorTabId
+  setTab: (tab: InspectorTabId) => void
+}) {
+  useDesktopLocale()
+  const [activeAccount, ...accounts] = useBotStore(
+    useShallow((s) => [s.accounts[bot.activeAccountId], ...getBotAccounts(bot, s.accounts)] as const)
+  )
+  const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
+  const updateNotes = useBotStore((s) => s.updateNotes)
+  const coordinationRoomId = useRooms((s) => s.rooms.find((r) => r.coordinatorId === bot.id)?.id)
+  const inspector = getPlatformInspector(bot.platformId)
+  const activeTab = resolveInspectorTab(bot.platformId, requestedTab)
+  const activeTabLabel = inspector.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
 
   return (
     <>
@@ -287,194 +325,252 @@ export function InfoPanel() {
         </IconButton>
       </PaneHeader>
 
-      {bot && inspector && (
-        <div className="min-h-0 flex-1 overflow-y-auto pb-4">
-          <BotHero key={bot.id} bot={bot} />
-          <InspectorProtocolCard bot={bot} activeTab={activeTab} onSelectTab={setTab} />
-          <Tabs
-            tabs={inspector.tabs}
-            platformKey={bot.platformId}
-            tab={activeTab}
-            onChange={setTab}
-          />
+      <div className="min-h-0 flex-1 overflow-y-auto pb-4">
+        <BotHero key={bot.id} bot={bot} account={activeAccount} />
+        <Tabs
+          tabs={inspector.tabs}
+          platformKey={bot.platformId}
+          tab={activeTab}
+          onChange={setTab}
+        />
 
-          <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
-            {activeTab === 'overview' ? (
-              <>
-                {bot.platformId === 'meta-muse' && bot.activeAccountId && (
-                  <>
-                    <QuotaSection accountId={bot.activeAccountId} />
-                    <ApprovalsSection accountId={bot.activeAccountId} />
-                    <SessionsSection accountId={bot.activeAccountId} />
-                    <SchedulesSection accountId={bot.activeAccountId} />
-                  </>
+        <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
+          {activeTab === 'overview' ? (
+            <>
+              <Section title={desktopCopy("协作调度", "Collaboration")}>
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input type="checkbox" checked={Boolean(coordinationRoomId)}
+                    onChange={(e) => setRoomAdministrator(bot.id, e.target.checked)} />{desktopCopy("设为管理员", "Set as Administrator")}</label>
+                {coordinationRoomId && (
+                  <button type="button" className="mt-2 text-[12px] text-accent-600"
+                    onClick={() => useBotStore.getState().selectBot(coordinationRoomId)}>{desktopCopy("打开调度对话", "Open coordination chat")}</button>
                 )}
-                {bot.platformId === 'grok' && bot.activeAccountId && (
-                  <>
-                    <GrokAccountAuthSection accountId={bot.activeAccountId} />
-                    <ApprovalsSection accountId={bot.activeAccountId} platformId="grok" />
-                    <GrokSessionsSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                      botId={bot.id}
-                    />
-                    <GrokTasksAndSubagentsSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                    />
-                    <GrokAutomationsSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                    />
-                    <GrokMemoriesAndSkillsSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                    />
-                  </>
-                )}
-                {bot.platformId === 'hark' && bot.activeAccountId && (
-                  <>
-                    <HarkBillingSection accountId={bot.activeAccountId} />
-                    <HarkHomeCardsSection accountId={bot.activeAccountId} botId={bot.id} />
-                    <HarkConversationsSection accountId={bot.activeAccountId} botId={bot.id} />
-                    <HarkScheduledTasksSection accountId={bot.activeAccountId} />
-                  </>
-                )}
-                {bot.platformId === 'dot' && bot.activeAccountId && (
-                  <>
-                    <DotCredentialsAndQuotaSection accountId={bot.activeAccountId} botId={bot.id} />
-                    <DotOrbitProfilesSection accountId={bot.activeAccountId} botId={bot.id} />
-                  </>
-                )}
-                {bot.platformId === 'hermes' && bot.activeAccountId && (
-                  <>
-                    <HermesServerSection accountId={bot.activeAccountId} />
-                    <ApprovalsSection accountId={bot.activeAccountId} platformId="hermes" />
-                    <HermesSessionsSection accountId={bot.activeAccountId} botId={bot.id} />
-                    <HermesJobsSection accountId={bot.activeAccountId} />
-                  </>
-                )}
-                {bot.platformId === 'antigravity' && bot.activeAccountId && (
-                  <>
-                    <AntigravityAccountAndModelSection accountId={bot.activeAccountId} />
-                    <AntigravityConversationsSection
-                      botId={bot.id}
-                      accountId={bot.activeAccountId}
-                      activeSessionId={bot.activeSessionId}
-                    />
-                  </>
-                )}
+              </Section>
+              {bot.platformId === 'meta-muse' && bot.activeAccountId && (
+                <>
+                  <QuotaSection accountId={bot.activeAccountId} />
+                  <ApprovalsSection accountId={bot.activeAccountId} />
+                  <SessionsSection accountId={bot.activeAccountId} />
+                  <SchedulesSection accountId={bot.activeAccountId} />
+                </>
+              )}
+              {bot.platformId === 'grok' && bot.activeAccountId && (
+                <>
+                  <GrokAccountAuthSection accountId={bot.activeAccountId} />
+                  <ApprovalsSection accountId={bot.activeAccountId} platformId="grok" />
+                  <GrokSessionsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                    botId={bot.id}
+                  />
+                  <GrokTasksAndSubagentsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                  />
+                  <GrokAutomationsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                  />
+                  <GrokMemoriesAndSkillsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                  />
+                </>
+              )}
+              {bot.platformId === 'hark' && bot.activeAccountId && (
+                <>
+                  <HarkBillingSection accountId={bot.activeAccountId} />
+                  <HarkHomeCardsSection accountId={bot.activeAccountId} botId={bot.id} />
+                  <HarkConversationsSection accountId={bot.activeAccountId} botId={bot.id} />
+                  <HarkScheduledTasksSection accountId={bot.activeAccountId} />
+                </>
+              )}
+              {bot.platformId === 'dot' && bot.activeAccountId && (
+                <>
+                  <DotCredentialsAndQuotaSection accountId={bot.activeAccountId} botId={bot.id} />
+                  <DotOrbitProfilesSection accountId={bot.activeAccountId} botId={bot.id} />
+                </>
+              )}
+              {bot.platformId === 'gemini' && <GeminiInfoSections key={bot.activeAccountId} bot={bot} />}
+              {bot.platformId === 'hermes' && bot.activeAccountId && (
+                <>
+                  <HermesServerSection accountId={bot.activeAccountId} />
+                  <ApprovalsSection accountId={bot.activeAccountId} platformId="hermes" />
+                  <HermesSessionsSection accountId={bot.activeAccountId} botId={bot.id} />
+                  <HermesJobsSection accountId={bot.activeAccountId} />
+                </>
+              )}
+              {bot.platformId === 'antigravity' && bot.activeAccountId && (
+                <>
+                  <AntigravityAccountAndModelSection accountId={bot.activeAccountId} />
+                  <AntigravityConversationsSection
+                    botId={bot.id}
+                    accountId={bot.activeAccountId}
+                    activeSessionId={bot.activeSessionId}
+                  />
+                </>
+              )}
+              {bot.platformId === 'cue' && bot.activeAccountId && (
+                <>
+                  <CueAccountAuthSection accountId={bot.activeAccountId} />
+                  <CueOverviewSection bot={bot} account={activeAccount} />
+                  <CueSessionsSection accountId={bot.activeAccountId} bot={bot} />
+                  <CueAutomationsSection accountId={bot.activeAccountId} />
+                  <CueSkillsSection accountId={bot.activeAccountId} />
+                </>
+              )}
+              {bot.platformId === 'ds-bot' && bot.activeAccountId && (
+                <>
+                  <DsBotServerSection accountId={bot.activeAccountId} agentId={bot.selectedAgentId} />
+                  <ApprovalsSection accountId={bot.activeAccountId} platformId="ds-bot" />
+                  <DsBotQuestionsSection accountId={bot.activeAccountId} />
+                  <DsBotUsageSection accountId={bot.activeAccountId} agentId={bot.selectedAgentId} />
+                  <DsBotSchedulesSection accountId={bot.activeAccountId} />
+                </>
+              )}
 
-                <Section title={t('Accounts')} flush>
-                  <AccountList bot={bot} accounts={accounts} />
-                </Section>
+              <Section title={t('Accounts')} flush>
+                <AccountList bot={bot} accounts={accounts} />
+              </Section>
 
-                {bot.platformId === 'meta-muse' && bot.activeAccountId && (
-                  <ConnectorsSection accountId={bot.activeAccountId} />
-                )}
-                {bot.platformId === 'hark' && bot.activeAccountId && (
-                  <HarkConnectorsSection accountId={bot.activeAccountId} />
-                )}
+              {bot.platformId === 'meta-muse' && bot.activeAccountId && (
+                <ConnectorsSection accountId={bot.activeAccountId} />
+              )}
+              {bot.platformId === 'hark' && bot.activeAccountId && (
+                <HarkConnectorsSection accountId={bot.activeAccountId} />
+              )}
 
-                <NotesAndProxyCollapsed
-                  bot={bot}
-                  onUpdateNotes={updateNotes}
-                  extraBeforeProxy={
-                    bot.platformId === 'meta-muse' && bot.activeAccountId ? (
-                      <>
-                        <GoalsSection accountId={bot.activeAccountId} />
-                        <MemorySection accountId={bot.activeAccountId} />
-                        <SkillsSection accountId={bot.activeAccountId} />
-                      </>
-                    ) : undefined
-                  }
-                />
-              </>
-            ) : !bot.activeAccountId ? (
-              <SignInRequiredSection
-                title={t(activeTabLabel)}
-                platformName={inspector.displayName}
+              <NotesAndProxyCollapsed
                 bot={bot}
-                accounts={accounts}
+                onUpdateNotes={updateNotes}
+                extraBeforeProxy={
+                  bot.platformId === 'meta-muse' && bot.activeAccountId ? (
+                    <>
+                      <GoalsSection accountId={bot.activeAccountId} />
+                      <MemorySection accountId={bot.activeAccountId} />
+                      <SkillsSection accountId={bot.activeAccountId} />
+                    </>
+                  ) : undefined
+                }
               />
-            ) : activeTab === 'memory' ? (
+            </>
+          ) : !bot.activeAccountId ? (
+            <SignInRequiredSection
+              title={t(activeTabLabel)}
+              platformName={inspector.displayName}
+              bot={bot}
+              accounts={accounts}
+            />
+          ) : activeTab === 'memory' ? (
+            bot.platformId === 'ds-bot' ? (
+              <DsBotMemorySection accountId={bot.activeAccountId} agentId={bot.selectedAgentId} />
+            ) : (
               <DotGoalAndThreadsSection accountId={bot.activeAccountId} />
-            ) : activeTab === 'library' ? (
-              bot.platformId === 'meta-muse' ? (
-                <FilesSection accountId={bot.activeAccountId} />
-              ) : bot.platformId === 'grok' ? (
-                <GrokFilesSection
+            )
+          ) : activeTab === 'library' ? (
+            bot.platformId === 'meta-muse' ? (
+              <FilesSection accountId={bot.activeAccountId} />
+            ) : bot.platformId === 'grok' ? (
+              <GrokFilesSection
+                accountId={bot.activeAccountId}
+                agentId={bot.selectedAgentId}
+              />
+            ) : bot.platformId === 'cue' ? (
+              <CueFilesSection
+                accountId={bot.activeAccountId}
+                sessionId={bot.activeSessionId}
+              />
+            ) : bot.platformId === 'hark' ? (
+              <HarkLibrarySection botId={bot.id} key={bot.activeAccountId + (bot.activeSessionId ?? '')} accountId={bot.activeAccountId} />
+            ) : (
+              <DotLibrarySection accountId={bot.activeAccountId} />
+            )
+          ) : activeTab === 'computer' ? (
+            bot.platformId === 'meta-muse' ? (
+              <>
+                <ComputerSection accountId={bot.activeAccountId} />
+                <PermissionsSection accountId={bot.activeAccountId} />
+                <SectionsCollapsed>
+                  <AgentDiagnosticSection accountId={bot.activeAccountId} />
+                </SectionsCollapsed>
+              </>
+            ) : bot.platformId === 'grok' ? (
+              <>
+                <GrokComputerSection
                   accountId={bot.activeAccountId}
                   agentId={bot.selectedAgentId}
                 />
-              ) : bot.platformId === 'hark' ? (
-                <HarkLibrarySection accountId={bot.activeAccountId} />
-              ) : (
-                <DotLibrarySection accountId={bot.activeAccountId} />
-              )
-            ) : activeTab === 'computer' ? (
-              bot.platformId === 'meta-muse' ? (
+                <GrokConnectorsAndMcpSection
+                  accountId={bot.activeAccountId}
+                  agentId={bot.selectedAgentId}
+                />
+              </>
+            ) : bot.platformId === 'cue' ? (
+              <>
+                <CueComputerSection
+                  accountId={bot.activeAccountId}
+                  agentId={bot.selectedAgentId}
+                  sessionId={bot.activeSessionId}
+                />
+                <CueConnectorsSection accountId={bot.activeAccountId} />
+              </>
+            ) : bot.platformId === 'hermes' ? (
+              <>
+                <HermesSkillsSection accountId={bot.activeAccountId} />
+                <HermesToolsetsSection accountId={bot.activeAccountId} />
+              </>
+            ) : bot.platformId === 'antigravity' ? (
+              <AntigravityEnvironmentsSection accountId={bot.activeAccountId} />
+            ) : (
+              <HarkComputerSection key={bot.activeAccountId + (bot.activeSessionId ?? '')} accountId={bot.activeAccountId} botId={bot.id} />
+            )
+          ) : (
+            /* activeTab === 'members' — Muse Sharing / Grok & Cue Agents / Hark Devices / Antigravity Agents */
+            <>
+              {bot.platformId === 'meta-muse' ? (
                 <>
-                  <ComputerSection accountId={bot.activeAccountId} />
-                  <PermissionsSection accountId={bot.activeAccountId} />
+                  <SharedAgentsSection accountId={bot.activeAccountId} />
+                  <InviteSection accountId={bot.activeAccountId} />
                   <SectionsCollapsed>
-                    <AgentDiagnosticSection accountId={bot.activeAccountId} />
+                    <PeersSection accountId={bot.activeAccountId} />
                   </SectionsCollapsed>
                 </>
               ) : bot.platformId === 'grok' ? (
                 <>
-                  <GrokComputerSection
+                  <GrokAgentsAndRoomsSection
                     accountId={bot.activeAccountId}
                     agentId={bot.selectedAgentId}
+                    botId={bot.id}
                   />
-                  <GrokConnectorsAndMcpSection
+                  <GrokMembersSection
                     accountId={bot.activeAccountId}
                     agentId={bot.selectedAgentId}
                   />
                 </>
-              ) : bot.platformId === 'hermes' ? (
+              ) : bot.platformId === 'cue' ? (
                 <>
-                  <HermesSkillsSection accountId={bot.activeAccountId} />
-                  <HermesToolsetsSection accountId={bot.activeAccountId} />
+                  <CueAgentsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                    botId={bot.id}
+                  />
+                  <CueAgentContactsSection
+                    accountId={bot.activeAccountId}
+                    agentId={bot.selectedAgentId}
+                    sessionId={bot.activeSessionId}
+                  />
                 </>
               ) : bot.platformId === 'antigravity' ? (
-                <AntigravityEnvironmentsSection accountId={bot.activeAccountId} />
+                <AntigravityAgentsSection accountId={bot.activeAccountId} />
+              ) : bot.platformId === 'ds-bot' ? (
+                <DsBotTeamRosterSection accountId={bot.activeAccountId} />
               ) : (
-                <HarkComputerSection accountId={bot.activeAccountId} botId={bot.id} />
-              )
-            ) : (
-              /* activeTab === 'members' — Muse Sharing / Grok Agents & Rooms / Hark Devices / Antigravity Agents */
-              <>
-                {bot.platformId === 'meta-muse' ? (
-                  <>
-                    <SharedAgentsSection accountId={bot.activeAccountId} />
-                    <InviteSection accountId={bot.activeAccountId} />
-                    <SectionsCollapsed>
-                      <PeersSection accountId={bot.activeAccountId} />
-                    </SectionsCollapsed>
-                  </>
-                ) : bot.platformId === 'grok' ? (
-                  <>
-                    <GrokAgentsAndRoomsSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                      botId={bot.id}
-                    />
-                    <GrokMembersSection
-                      accountId={bot.activeAccountId}
-                      agentId={bot.selectedAgentId}
-                    />
-                  </>
-                ) : bot.platformId === 'antigravity' ? (
-                  <AntigravityAgentsSection accountId={bot.activeAccountId} />
-                ) : (
-                  <HarkInviteAndSessionsSection accountId={bot.activeAccountId} />
-                )}
-              </>
-            )}
-          </div>
+                <HarkInviteAndSessionsSection accountId={bot.activeAccountId} />
+              )}
+            </>
+          )}
         </div>
-      )}
+      </div>
     </>
   )
 }

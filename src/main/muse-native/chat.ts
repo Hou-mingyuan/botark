@@ -13,12 +13,95 @@
  */
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import type { MuseNativeGateway, SubscriptionHandle } from './gateway'
+import { setTimeout as delay } from 'node:timers/promises'
+import {
+  assistantMessageId,
+  assistantTextFromPayload,
+  chatAckIds,
+  chatAckSessionId,
+  chatEvent,
+  chatEventDeviceId,
+  chatParentMessageId,
+  chatPlaceholderText,
+  chatUserMessageId,
+  historyAssistantsAfterTurn,
+  isMuseIdleActivity,
+  isMuseToolEvent,
+  mergeMonotonic,
+  mergeRichWidgets,
+  museEventSessionId,
+  parseAgentStatus,
+  parseMediaParts,
+  parseOptionWidgets,
+  parseRichWidgets,
+  parseToolCall,
+  remoteToolId,
+  type HistoryRow,
+  type MuseChatEvent,
+  type MuseMediaPart,
+  type MuseOptionWidget,
+  type MuseRichWidget,
+  type MuseToolCall,
+  type RemoteCardType
+} from './chatExtractors'
+import { MuseGatewayError, type MuseNativeGateway, type SubscriptionHandle } from './gateway'
+import { abortable } from './lifecycle'
+
+export {
+  historyAssistants,
+  historyAssistantsAfterTurn,
+  isMuseBusyActivity,
+  isMuseIdleActivity,
+  mergeMonotonic,
+  museEventSessionId,
+  MUSE_BUSY_ACTIVITY,
+  parseAgentStatus,
+  parseHistoryTranscript,
+  parseMediaParts,
+  parseMuseTimestampMs,
+  parseOptionWidgets,
+  parseRichWidgets,
+  parseToolCall,
+  transcriptText
+} from './chatExtractors'
+export type {
+  MuseAgentActivity,
+  MuseChatEvent,
+  MuseHistoryMessage,
+  MuseMediaPart,
+  MuseOptionWidget,
+  MuseRichWidget,
+  MuseToolCall
+} from './chatExtractors'
+
+/** Abort reason for a turn replaced by a newer send: stop locally, keep it running server-side. */
+export const MUSE_STREAM_SUPERSEDED = 'superseded'
+export const MUSE_STREAM_STOPPED = 'stopped'
+
+export function isMuseStop(signal: AbortSignal): boolean {
+  return signal.reason === MUSE_STREAM_STOPPED ||
+    (signal.reason instanceof DOMException && signal.reason.name === 'AbortError')
+}
+
+export function createMuseTurnDeadline(opts: { signal?: AbortSignal; timeoutMs?: number }): {
+  signal: AbortSignal
+  dispose(): void
+} {
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(opts.signal?.reason)
+  opts.signal?.addEventListener('abort', onAbort, { once: true })
+  if (opts.signal?.aborted) onAbort()
+  const timer = setTimeout(() => controller.abort(new MuseGatewayError('Muse turn timed out', 'timeout')), opts.timeoutMs ?? 600_000)
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+  }
+}
 
 /** Client capabilities the web client advertises (`delta_stream` enables text deltas). */
-/** Abort reason for a turn replaced by a newer send: stop locally, keep it running server-side. */
-export const MUSE_STREAM_SUPERSEDED = "superseded"
-
 export const MUSE_CHAT_CAPABILITIES = [
   'hotel_results',
   'chat_cancel',
@@ -27,749 +110,7 @@ export const MUSE_CHAT_CAPABILITIES = [
   'custom_reactions_facebook_thumbs_up_v1'
 ]
 
-/** Busy activity_code set from muse.ai client (tC/tT). */
-export const MUSE_BUSY_ACTIVITY = new Set([
-  'responding',
-  'composing',
-  'making_something',
-  'working',
-  'waiting_for_subagents',
-  'compacting'
-])
-
-export function isMuseBusyActivity(code: string): boolean {
-  return MUSE_BUSY_ACTIVITY.has(code) || code === 'needs_approval'
-}
-
-/** Non-busy / settled codes (online/idle or anything outside the busy set). */
-export function isMuseIdleActivity(code: string): boolean {
-  if (!code) return true
-  if (code === 'online' || code === 'idle') return true
-  if (code === 'guided_onboarding') return false
-  return !isMuseBusyActivity(code)
-}
-
-export interface MuseChatEvent {
-  name: string
-  seq: number
-  payload: Record<string, unknown>
-}
-
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : ''
-}
-
-function obj(v: unknown): Record<string, unknown> {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
-}
-
-export interface MuseToolCall {
-  id: string
-  name: string
-  toolType?: string
-  status: 'running' | 'completed' | 'errored'
-  summary?: string
-}
-
-export interface MuseMediaPart {
-  kind: 'image' | 'file'
-  path: string
-  name?: string
-  imageId?: string
-  mimeType?: string
-}
-
-
-/** Read-only rich widgets (no commerce actions). */
-export type MuseRichWidget =
-  | {
-      kind: 'shopping_results' | 'shopping_results_v2'
-      widgetId: string
-      products: Array<{
-        name: string
-        url?: string
-        imageUrl?: string
-        price?: string
-        retailer?: string
-      }>
-    }
-  | {
-      kind: 'shopping_cart'
-      widgetId: string
-      retailerName?: string
-      subtotal?: string
-      items: Array<{ id: string; name: string; quantity: number; imageUrl?: string; linePrice?: string }>
-    }
-  | {
-      kind: 'local_map'
-      widgetId: string
-      html?: string
-      places: Array<{ id: string; name: string; latitude: number; longitude: number; category?: string }>
-    }
-  | {
-      kind: 'marketplace_map'
-      widgetId: string
-      listings: Array<{
-        id: string
-        name: string
-        url?: string
-        price?: string
-        imageUrl?: string
-        latitude?: number
-        longitude?: number
-      }>
-    }
-  | { kind: 'html'; widgetId: string; html: string; downloadable?: boolean }
-  | { kind: 'slides'; widgetId: string; label: string; path?: string; slug: string }
-  | {
-      kind: 'image_options'
-      widgetId: string
-      images: Array<{ path: string; imageId?: string }>
-      multiSelect?: boolean
-      selectedPath?: string | null
-      selectedIndices?: number[]
-      baseVersion: number
-    }
-  | {
-      kind: 'text_with_button'
-      widgetId: string
-      text: string
-      buttons: Array<{ label: string; actionText?: string; url?: string; command?: string }>
-    }
-  | {
-      kind: 'generic_list'
-      widgetId: string
-      title?: string
-      items: Array<{ id: string; title: string; subtitle?: string; sendText?: string; url?: string }>
-    }
-  | {
-      kind: 'voice_options'
-      widgetId: string
-      voices: Array<{ id: string; name: string; description?: string; selected?: boolean }>
-    }
-  | {
-      kind: 'markdown'
-      widgetId: string
-      title?: string
-      markdown: string
-      path?: string
-    }
-  | {
-      kind: 'hotel_results'
-      widgetId: string
-      hotels: Array<{ name: string; price?: string; rating?: string; url?: string; imageUrl?: string; location?: string }>
-    }
-  | {
-      kind: 'idea_cards'
-      widgetId: string
-      cards: Array<{ id: string; title: string; subtitle?: string; prompt?: string }>
-    }
-
-export interface MuseOptionWidget {
-  kind: 'option'
-  widgetId: string
-  options: string[]
-  buttonStyle: 'dotted_lines' | 'center_aligned_filled'
-  customInputPlaceholder?: string
-  selectedText?: string | null
-  baseVersion: number
-}
-
-export interface MuseAgentActivity {
-  code: string
-  text: string | null
-  emoji: string | null
-  agentId: string | null
-  subagents: number
-  busy: boolean
-  cta: { command?: string; label?: string } | null
-}
-
-export function parseAgentStatus(payload: Record<string, unknown>): MuseAgentActivity {
-  const code = str(payload['activity_code'])
-  const ctaRaw = obj(payload['cta'])
-  const cta =
-    code === 'out_of_credits'
-      ? {
-          command: str(ctaRaw['command']) || undefined,
-          label: str(ctaRaw['label']) || undefined
-        }
-      : null
-  return {
-    code,
-    text: str(payload['activity_text']) || null,
-    emoji: str(payload['activity_emoji']) || null,
-    agentId: str(payload['agent_id']) || null,
-    subagents: Number(payload['count'] ?? 0) || 0,
-    busy: isMuseBusyActivity(code),
-    cta
-  }
-}
-
-/** Parse option widgets from a message / presentation payload. */
-export function parseOptionWidgets(payload: Record<string, unknown>): MuseOptionWidget[] {
-  const bags: unknown[] = []
-  for (const key of ['widgets', 'presentations', 'presentation']) {
-    const v = payload[key]
-    if (Array.isArray(v)) bags.push(...v)
-    else if (v && typeof v === 'object') bags.push(v)
-  }
-  const nested = obj(payload['transcript'])
-  for (const key of ['widgets', 'presentations']) {
-    const v = nested[key]
-    if (Array.isArray(v)) bags.push(...v)
-  }
-  const out: MuseOptionWidget[] = []
-  for (const item of bags) {
-    const w = obj(item)
-    const kind = str(w['kind']) || str(w['type'])
-    if (kind !== 'option') continue
-    const data = obj(w['data'])
-    const optsRaw = Array.isArray(data['options'])
-      ? (data['options'] as unknown[])
-      : Array.isArray(w['options'])
-        ? (w['options'] as unknown[])
-        : []
-    const options: string[] = []
-    for (const o of optsRaw) {
-      const s = typeof o === 'string' ? o.trim() : str(obj(o)['text'] || obj(o)['label']).trim()
-      if (s && !options.includes(s)) options.push(s)
-    }
-    if (!options.length) continue
-    const style = str(data['button_style'] || w['button_style'])
-    const custom = obj(data['custom_input'] || w['custom_input'] || data['customInput'])
-    const state = obj(w['state'])
-    const stateData = obj(state['data'])
-    out.push({
-      kind: 'option',
-      widgetId: str(w['widget_id'] || w['widgetId'] || w['id']),
-      options,
-      buttonStyle: style === 'center_aligned_filled' ? 'center_aligned_filled' : 'dotted_lines',
-      customInputPlaceholder: str(custom['placeholder']) || undefined,
-      selectedText: (str(stateData['selectedText']) || str(state['selectedText']) || null) as string | null,
-      baseVersion: Number(state['version'] ?? w['version'] ?? 0) || 0
-    })
-  }
-  return out
-}
-
-
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
-}
-
-function coord(v: unknown): { latitude: number; longitude: number } | null {
-  const o = asObj(v)
-  if (!o) return null
-  const latitude = o['latitude']
-  const longitude = o['longitude']
-  if (typeof latitude !== 'number' || typeof longitude !== 'number') return null
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null
-  return { latitude, longitude }
-}
-
-/** Parse shopping / maps / html / slides widgets for read-only display. */
-export function parseRichWidgets(payload: Record<string, unknown>): MuseRichWidget[] {
-  const bags: unknown[] = []
-  for (const key of ['widgets', 'presentations', 'presentation']) {
-    const v = payload[key]
-    if (Array.isArray(v)) bags.push(...v)
-    else if (v && typeof v === 'object') bags.push(v)
-  }
-  const nested = asObj(payload['data'])
-  if (nested) {
-    for (const key of ['widgets', 'presentations']) {
-      const v = nested[key]
-      if (Array.isArray(v)) bags.push(...v)
-    }
-  }
-  const out: MuseRichWidget[] = []
-  for (const raw of bags) {
-    const w = asObj(raw)
-    if (!w) continue
-    const kind = str(w['kind'] || w['widget_kind'] || w['widgetKind'])
-    const widgetId = str(w['widget_id'] || w['widgetId'] || w['presentation_id'] || w['id'] || `${kind}-${out.length}`)
-    const data = asObj(w['data']) || w
-    if (kind === 'shopping_results' || kind === 'shopping_results_v2') {
-      const productsRaw = data['products']
-      const products: Array<{
-        name: string
-        url?: string
-        imageUrl?: string
-        price?: string
-        retailer?: string
-      }> = []
-      if (Array.isArray(productsRaw)) {
-        for (const row of productsRaw) {
-          const o = asObj(row)
-          if (!o) continue
-          const name = str(o['product_name'] || o['productName'] || o['name'])
-          if (!name) continue
-          products.push({
-            name,
-            url: str(o['url']) || undefined,
-            imageUrl: str(o['image_url'] || o['imageUrl']) || undefined,
-            price: str(o['price'] || o['line_price'] || o['linePrice']) || undefined,
-            retailer: str(o['retailer_name'] || o['retailerName'] || o['provider']) || undefined
-          })
-        }
-      }
-      if (products.length) out.push({ kind, widgetId, products: products.slice(0, 24) })
-      continue
-    }
-    if (kind === 'shopping_cart') {
-      const itemsRaw = data['items']
-      const items: Array<{ id: string; name: string; quantity: number; imageUrl?: string; linePrice?: string }> = []
-      if (Array.isArray(itemsRaw)) {
-        for (const row of itemsRaw) {
-          const o = asObj(row)
-          if (!o) continue
-          const id = str(o['id'])
-          const name = str(o['name'])
-          const quantity = o['quantity']
-          if (!id || !name || typeof quantity !== 'number' || !(quantity > 0)) continue
-          items.push({
-            id,
-            name,
-            quantity,
-            imageUrl: str(o['image_url'] || o['imageUrl']) || undefined,
-            linePrice: str(o['line_price'] || o['linePrice']) || undefined
-          })
-        }
-      }
-      if (items.length) {
-        out.push({
-          kind: 'shopping_cart',
-          widgetId,
-          items: items.slice(0, 40),
-          retailerName: str(data['retailer_name'] || data['retailerName']) || undefined,
-          subtotal: str(data['subtotal']) || undefined
-        })
-      }
-      continue
-    }
-    if (kind === 'local_map') {
-      const html = str(data['html']) || undefined
-      const places: Array<{ id: string; name: string; latitude: number; longitude: number; category?: string }> = []
-      const typed = asObj(data['typed_data'] || data['typedData'] || data['scene'])
-      const elements = typed && Array.isArray(typed['elements']) ? typed['elements'] : data['elements']
-      if (Array.isArray(elements)) {
-        for (const row of elements) {
-          const o = asObj(row)
-          if (!o) continue
-          const c = coord(o['coordinate'])
-          const name = str(o['name'])
-          const id = str(o['id'] || o['place_id'] || o['placeId'] || name)
-          if (!c || !name) continue
-          places.push({
-            id,
-            name,
-            latitude: c.latitude,
-            longitude: c.longitude,
-            category: str(o['category']) || undefined
-          })
-        }
-      }
-      if (html || places.length) out.push({ kind: 'local_map', widgetId, html, places: places.slice(0, 40) })
-      continue
-    }
-    if (kind === 'marketplace_map') {
-      const listings: Array<{
-        id: string
-        name: string
-        url?: string
-        price?: string
-        imageUrl?: string
-        latitude?: number
-        longitude?: number
-      }> = []
-      const typed = asObj(data['typed_data'] || data['typedData'])
-      const elements = typed && Array.isArray(typed['elements']) ? typed['elements'] : data['elements']
-      if (Array.isArray(elements)) {
-        for (const row of elements.slice(0, 24)) {
-          const o = asObj(row)
-          if (!o) continue
-          const id = str(o['id'] || o['listing_id'] || o['listingId'])
-          const name = str(o['name'])
-          if (!id || !name) continue
-          const c = o['coordinate'] != null ? coord(o['coordinate']) : null
-          listings.push({
-            id,
-            name,
-            url: str(o['url']) || undefined,
-            price: str(o['price'] || o['sale_price'] || o['salePrice']) || undefined,
-            imageUrl: str(o['image_url'] || o['imageUrl']) || undefined,
-            latitude: c?.latitude,
-            longitude: c?.longitude
-          })
-        }
-      }
-      if (listings.length) out.push({ kind: 'marketplace_map', widgetId, listings })
-      continue
-    }
-    if (kind === 'html') {
-      const html = str(data['html'])
-      if (html.trim()) {
-        out.push({
-          kind: 'html',
-          widgetId,
-          html: html.slice(0, 200_000),
-          downloadable: data['downloadable'] === true
-        })
-      }
-      continue
-    }
-    if (kind === 'slides') {
-      const deck = asObj(data['deck']) || data
-      const label = str(deck['label'] || data['label'] || data['display_text'] || 'Slides')
-      const slug = str(data['slug'])
-      const path = str(deck['path'] || data['path']) || undefined
-      if (slug) out.push({ kind: 'slides', widgetId, label, slug, path })
-      continue
-    }
-    if (kind === 'image_options') {
-      const imagesRaw = data['images']
-      const images: Array<{ path: string; imageId?: string }> = []
-      if (Array.isArray(imagesRaw)) {
-        for (const row of imagesRaw) {
-          const o = asObj(row)
-          if (!o) continue
-          const path = str(o['path']).trim()
-          if (!path) continue
-          const imageId = str(o['image_id'] || o['imageId']) || undefined
-          images.push(imageId ? { path, imageId } : { path })
-        }
-      }
-      if (!images.length) continue
-      const state = asObj(w['state']) || {}
-      const stateData = asObj(state['data']) || {}
-      const selectedPath = str(stateData['selectedPath'] || state['selectedPath']) || null
-      const selectedIndices = Array.isArray(stateData['selectedIndices'])
-        ? (stateData['selectedIndices'] as unknown[]).filter((n): n is number => typeof n === 'number')
-        : Array.isArray(state['selectedIndices'])
-          ? (state['selectedIndices'] as unknown[]).filter((n): n is number => typeof n === 'number')
-          : []
-      out.push({
-        kind: 'image_options',
-        widgetId,
-        images: images.slice(0, 12),
-        multiSelect: data['multi_select'] === true || data['multiSelect'] === true,
-        selectedPath,
-        selectedIndices,
-        baseVersion: Number(state['version'] ?? w['version'] ?? 0) || 0
-      })
-      continue
-    }
-    if (kind === 'text_with_button') {
-      const inner = asObj(data['textWithButton'] || data['text_with_button']) || data
-      const text = str(inner['text'] || inner['markdown'] || inner['body'] || inner['content'] || w['display_text'] || w['title'])
-      const btnsRaw = inner['buttons'] ?? inner['actions'] ?? (inner['button'] ? [inner['button']] : [])
-      const buttons: Array<{ label: string; actionText?: string; url?: string; command?: string }> = []
-      if (Array.isArray(btnsRaw)) {
-        for (const row of btnsRaw) {
-          const b = asObj(row)
-          if (!b) continue
-          const label = str(b['label'] || b['title'] || b['text'])
-          if (!label) continue
-          buttons.push({
-            label,
-            actionText: str(b['send_text'] || b['sendText'] || b['message'] || b['prompt']) || undefined,
-            url: str(b['url'] || b['href']) || undefined,
-            command: str(b['command'] || b['action']) || undefined
-          })
-        }
-      }
-      if (text || buttons.length) {
-        out.push({ kind: 'text_with_button', widgetId, text, buttons: buttons.slice(0, 8) })
-      }
-      continue
-    }
-    if (kind === 'generic_list') {
-      const itemsRaw = data['items'] ?? data['rows'] ?? data['elements']
-      const items: Array<{ id: string; title: string; subtitle?: string; sendText?: string; url?: string }> = []
-      if (Array.isArray(itemsRaw)) {
-        for (const row of itemsRaw.slice(0, 30)) {
-          const o = asObj(row)
-          if (!o) continue
-          const rowData = asObj(o['data']) || o
-          const title = str(o['title'] || o['label'] || o['name'] || rowData['title'] || rowData['text'])
-          if (!title) continue
-          const id = str(o['id'] || rowData['id'] || `${widgetId}-${items.length}`)
-          const typ = str(o['type'] || o['kind'])
-          const sendText =
-            typ === 'send_message'
-              ? str(rowData['text'] || rowData['message'] || title)
-              : str(o['send_text'] || o['sendText'] || rowData['send_text']) || undefined
-          items.push({
-            id,
-            title,
-            subtitle: str(o['subtitle'] || o['description'] || rowData['subtitle']) || undefined,
-            sendText: sendText || undefined,
-            url: str(o['url'] || rowData['url']) || undefined
-          })
-        }
-      }
-      if (items.length) {
-        out.push({
-          kind: 'generic_list',
-          widgetId,
-          title: str(data['title'] || w['title'] || w['display_text']) || undefined,
-          items
-        })
-      }
-      continue
-    }
-    if (kind === 'voice_options') {
-      const optsRaw = data['options'] ?? data['voices'] ?? data['items']
-      const voices: Array<{ id: string; name: string; description?: string; selected?: boolean }> = []
-      const state = asObj(w['state']) || {}
-      const stateData = asObj(state['data']) || {}
-      const selectedId = str(stateData['selectedVoiceId'] || stateData['voiceId'] || data['selected_voice_id'])
-      if (Array.isArray(optsRaw)) {
-        for (const row of optsRaw.slice(0, 20)) {
-          const o = asObj(row)
-          if (!o) continue
-          const id = str(o['id'] || o['voice_id'] || o['voiceId'] || o['name'])
-          const name = str(o['name'] || o['label'] || o['title'] || id)
-          if (!name) continue
-          voices.push({
-            id: id || name,
-            name,
-            description: str(o['description'] || o['subtitle'] || o['style']) || undefined,
-            selected: Boolean(o['selected'] || (selectedId && id === selectedId))
-          })
-        }
-      }
-      if (voices.length) {
-        out.push({ kind: 'voice_options', widgetId, voices })
-      }
-      continue
-    }
-    if (
-      kind === 'markdown' ||
-      kind === 'document' ||
-      kind === 'report' ||
-      kind === 'artifact' ||
-      kind === 'text_document'
-    ) {
-      const md = str(
-        data['markdown'] ||
-          data['content'] ||
-          data['text'] ||
-          data['body'] ||
-          w['markdown'] ||
-          w['content'] ||
-          w['display_text']
-      )
-      const path = str(data['path'] || data['file_path'] || w['path']) || undefined
-      const title = str(data['title'] || data['label'] || data['filename'] || w['title']) || undefined
-      if (md.trim() || path) {
-        out.push({
-          kind: 'markdown',
-          widgetId,
-          title,
-          markdown: md.slice(0, 150_000),
-          path
-        })
-      }
-      continue
-    }
-    if (kind === 'hotel_results' || kind === 'hotels' || kind === 'hotel_search_results') {
-      const hotelsRaw = data['hotels'] ?? data['results'] ?? data['items']
-      const hotels: Array<{
-        name: string
-        price?: string
-        rating?: string
-        url?: string
-        imageUrl?: string
-        location?: string
-      }> = []
-      if (Array.isArray(hotelsRaw)) {
-        for (const row of hotelsRaw.slice(0, 20)) {
-          const o = asObj(row)
-          if (!o) continue
-          const name = str(o['name'] || o['hotel_name'] || o['title'])
-          if (!name) continue
-          hotels.push({
-            name,
-            price: str(o['price'] || o['rate'] || o['price_label'] || o['total_price']) || undefined,
-            rating: str(o['rating'] || o['stars'] || o['review_score']) || undefined,
-            url: str(o['url'] || o['booking_url'] || o['deeplink']) || undefined,
-            imageUrl: str(o['image_url'] || o['imageUrl'] || o['thumbnail']) || undefined,
-            location: str(o['location'] || o['neighborhood'] || o['address']) || undefined
-          })
-        }
-      }
-      if (hotels.length) {
-        out.push({ kind: 'hotel_results', widgetId, hotels })
-      }
-      continue
-    }
-    if (kind === 'idea_cards' || kind === 'ideas' || kind === 'idea_card') {
-      const cardsRaw = data['cards'] ?? data['ideas'] ?? data['items'] ?? [data]
-      const cards: Array<{ id: string; title: string; subtitle?: string; prompt?: string }> = []
-      if (Array.isArray(cardsRaw)) {
-        for (const row of cardsRaw.slice(0, 16)) {
-          const o = asObj(row)
-          if (!o) continue
-          const title = str(o['title'] || o['headline'] || o['name'] || o['text'])
-          if (!title) continue
-          cards.push({
-            id: str(o['id'] || o['idea_card_id'] || `${widgetId}-${cards.length}`),
-            title,
-            subtitle: str(o['subtitle'] || o['description'] || o['category']) || undefined,
-            prompt: str(o['prompt'] || o['send_text'] || o['query'] || title) || undefined
-          })
-        }
-      }
-      if (cards.length) {
-        out.push({ kind: 'idea_cards', widgetId, cards })
-      }
-      continue
-    }
-
-  }
-  return out
-}
-
-
-export function parseToolCall(
-  eventName: string,
-  payload: Record<string, unknown>,
-  messageId: string,
-  displayText?: string
-): MuseToolCall | null {
-  const started = eventName === 'tool_call.started' || eventName === 'delta.tool_start'
-  const name = str(payload['name']) || 'tool_call'
-  const toolType = str(payload['tool_type']) || undefined
-  const id = str(payload['tool_id']) || messageId || name
-  let status: MuseToolCall['status'] = started ? 'running' : 'completed'
-  if (!started) {
-    const result = obj(payload['result'])
-    if (result['success'] === false) status = 'errored'
-  }
-  const summary =
-    (displayText && displayText.trim()) ||
-    str(payload['summary']) ||
-    undefined
-  return { id, name, toolType, status, summary }
-}
-
-export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart[] {
-  const out: MuseMediaPart[] = []
-  const seen = new Set<string>()
-  const push = (kind: 'image' | 'file', path: string, extra?: Partial<MuseMediaPart>) => {
-    const p = path.trim()
-    if (!p || seen.has(p)) return
-    seen.add(p)
-    const name = extra?.name || p.split('/').pop() || p
-    out.push({ kind, path: p, name, imageId: extra?.imageId, mimeType: extra?.mimeType })
-  }
-  const walkContent = (items: unknown) => {
-    if (!Array.isArray(items)) return
-    for (const raw of items) {
-      const c = obj(raw)
-      const typ = str(c['type']).toLowerCase()
-      if (typ === 'image') {
-        const path = str(c['path']) || str(c['url'])
-        if (path) push('image', path, { imageId: str(c['image_id'] || c['imageId']) || undefined, mimeType: str(c['mime_type']) || undefined })
-      } else if (typ === 'images' && Array.isArray(c['images'])) {
-        for (const im of c['images'] as unknown[]) {
-          const i = obj(im)
-          const path = str(i['path']) || str(i['url'])
-          if (path) push('image', path, { imageId: str(i['image_id'] || i['imageId']) || undefined })
-        }
-      } else if (typ === 'file' || typ === 'file_ref' || typ === 'audio' || typ === 'video') {
-        const path = str(c['path']) || str(c['filename']) || str(c['url'])
-        if (path) {
-          const mime =
-            str(c['mime_type'] || c['mimeType']) ||
-            (typ === 'audio' ? 'audio/*' : typ === 'video' ? 'video/*' : '') ||
-            undefined
-          push('file', path, {
-            name: str(c['filename'] || c['label']) || undefined,
-            mimeType: mime || undefined
-          })
-        }
-      }
-    }
-  }
-  walkContent(payload['content'])
-  const transcript = obj(payload['transcript'])
-  const messages = transcript['messages']
-  if (Array.isArray(messages)) {
-    for (const msg of messages) {
-      walkContent(obj(msg)['content'])
-    }
-  }
-  // resources[] on the envelope sometimes carries media URIs
-  const resources = payload['resources']
-  if (Array.isArray(resources)) {
-    for (const r of resources) {
-      const o = obj(r)
-      const path = str(o['path']) || str(o['uri']) || str(o['url'])
-      if (!path) continue
-      const mt = str(o['mime_type'] || o['mimeType'] || o['media_type']).toLowerCase()
-      const kind: 'image' | 'file' = mt.startsWith('image') || str(o['file_type']) === 'image' ? 'image' : 'file'
-      push(kind, path, { mimeType: mt || undefined, name: str(o['name']) || undefined })
-    }
-  }
-  // tool result metadata file_paths
-  const result = obj(payload['result'])
-  const meta = obj(result['metadata'])
-  const filePaths = meta['file_paths']
-  if (Array.isArray(filePaths)) {
-    const ft = str(meta['file_type']) || 'file'
-    for (const fp of filePaths) {
-      if (typeof fp === 'string' && fp.trim()) {
-        push(ft === 'image' ? 'image' : 'file', fp)
-      }
-    }
-  }
-  return out
-}
-
-
-
-/** Final assistant text from a delta.message_done transcript. */
-export function transcriptText(payload: Record<string, unknown>): string {
-  const t = obj(payload['transcript'])
-  const msgs = Array.isArray(t['messages']) ? (t['messages'] as unknown[]) : []
-  const out: string[] = []
-  for (const m of msgs) {
-    const mm = obj(m)
-    if (mm['role'] && mm['role'] !== 'assistant') continue
-    const content = Array.isArray(mm['content']) ? (mm['content'] as unknown[]) : []
-    for (const c of content) {
-      const cc = obj(c)
-      const typ = str(cc['type']).toLowerCase()
-      if ((typ === 'text' || typ === 'markdown' || !typ) && typeof cc['text'] === 'string') {
-        out.push(cc['text'] as string)
-      } else if (typeof cc['markdown'] === 'string') {
-        out.push(cc['markdown'] as string)
-      }
-    }
-    if (!content.length && typeof mm['content'] === 'string') {
-      out.push(mm['content'] as string)
-    }
-  }
-  const cleaned = out
-    .join('\n\n')
-    .replace(/\[\[hatch_widget:[^\]]+\]\]/g, '')
-    .trim()
-  return cleaned
-}
-
-function assistantTextFromPayload(p: Record<string, unknown>): string {
-  const raw =
-    transcriptText(p) ||
-    str(p['display_text']) ||
-    str(p['markdown']) ||
-    str(p['content']) ||
-    str(p['text']) ||
-    ''
-  return raw.replace(/\[\[hatch_widget:[^\]]+\]\]/g, '').trim()
-}
+const REMOTE_EVENT = /^(?:delta\.)?(?:browser|computer|ui_widget)(?:[.:_]|$)/i
 
 /**
  * One `chat.subscribe` per connection; re-subscribes after every reconnect.
@@ -777,59 +118,84 @@ function assistantTextFromPayload(p: Record<string, unknown>): string {
  */
 export class MuseChatChannel extends EventEmitter {
   private handle: SubscriptionHandle | null = null
+  private pending: SubscriptionHandle | null = null
   private opening: Promise<void> | null = null
-  private stopped = false
+  private retryTimer?: ReturnType<typeof setTimeout>
+  private readonly lifetime = new AbortController()
+
+  private readonly onPhase = (phase: string): void => {
+    if (phase === 'ready') void this.ensure().catch(() => undefined)
+  }
 
   constructor(private readonly gw: MuseNativeGateway) {
     super()
     this.setMaxListeners(50)
-    gw.on('phase', (p: string) => {
-      if (p === 'ready' && !this.stopped && !this.handle) void this.ensure().catch(() => undefined)
-    })
+    gw.on('phase', this.onPhase)
   }
 
   async ensure(): Promise<void> {
+    const { signal } = this.lifetime
+    signal.throwIfAborted()
     if (this.handle) return
     if (this.opening) return this.opening
-    this.opening = (async () => {
-      const h = await this.gw.subscribe('chat.subscribe', { capabilities: MUSE_CHAT_CAPABILITIES }, (e) => {
-        if (e['type'] !== 'event') return
-        const name = str(e['event']) || str(e['event_name'])
-        if (!name) return
-        // Tolerate top-level fields when payload is thin.
-        const payload = { ...obj(e), ...obj(e['payload']) }
-        delete payload['type']
-        delete payload['event']
-        delete payload['event_name']
-        delete payload['seq']
-        delete payload['ts_ms']
-        delete payload['payload']
-        this.emit('event', { name, seq: Number(e['seq'] ?? 0), payload } satisfies MuseChatEvent)
-      })
-      await h.ack
-      this.handle = h
-      h.done.then(
-        () => this.onEnded(h),
-        () => this.onEnded(h)
-      )
-    })().finally(() => {
-      this.opening = null
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    const opening = abortable(signal, async () => {
+      const h = await this.gw.subscribe('chat.subscribe', { capabilities: MUSE_CHAT_CAPABILITIES }, (raw) => {
+        const event = chatEvent(raw)
+        if (!signal.aborted && event) this.emit('event', event)
+      }, signal)
+      if (signal.aborted) {
+        h.cancel('disposed')
+        signal.throwIfAborted()
+      }
+      this.pending = h
+      try {
+        await h.ack
+        signal.throwIfAborted()
+        this.handle = h
+        void h.done.then(() => this.onEnded(h), () => this.onEnded(h))
+        this.emit('resumed')
+      } catch (err) {
+        h.cancel('subscription setup failed')
+        throw err
+      } finally {
+        if (this.pending === h) this.pending = null
+      }
+    }).finally(() => {
+      if (this.opening === opening) this.opening = null
     })
-    return this.opening
+    this.opening = opening
+    void opening.catch(() => this.scheduleRetry(1500))
+    return opening
   }
 
   private onEnded(h: SubscriptionHandle): void {
     if (this.handle !== h) return
     this.handle = null
     this.emit('ended')
-    // If the socket is still up the server closed only the subscription: reopen.
-    if (!this.stopped && this.gw.isReady()) void this.ensure().catch(() => undefined)
+    this.scheduleRetry(0)
+  }
+
+  private scheduleRetry(ms: number): void {
+    if (this.lifetime.signal.aborted || this.handle || this.retryTimer || !this.gw.isReady()) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      if (this.gw.isReady()) void this.ensure().catch(() => undefined)
+    }, ms)
   }
 
   stop(): void {
-    this.stopped = true
-    this.handle?.cancel()
+    this.lifetime.abort(new MuseGatewayError('chat channel disposed', 'closed'))
+    this.gw.off('phase', this.onPhase)
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    const handle = this.handle
     this.handle = null
+    handle?.cancel('disposed')
+    this.pending?.cancel('disposed')
+    this.pending = null
+    this.removeAllListeners()
   }
 }
 
@@ -875,7 +241,11 @@ export interface StreamChatInput {
   /** Origin metadata for option-widget taps. */
   messageOrigin?: Record<string, unknown>
   /** Called once the server acknowledged this user message. */
-  onAck?: () => void
+  onAck?: (sessionId?: string) => void
+  onSessionId?: (sessionId: string) => void
+  /** Check that a delayed Stop still owns the session. */
+  canCancel?: () => boolean
+  beforeSend?: (signal: AbortSignal) => Promise<unknown>
 }
 
 /** Build chat.stream `items` from text + optional attachment items. */
@@ -905,22 +275,40 @@ export async function streamChat(
   channel: MuseChatChannel,
   input: StreamChatInput,
   onUpdate: (u: ChatStreamUpdate) => void,
-  opts: { timeoutMs?: number; settleMs?: number; recoverMs?: number; signal?: AbortSignal } = {}
+  opts: { timeoutMs?: number; settleMs?: number; recoverMs?: number; signal?: AbortSignal; deadline?: AbortSignal } = {}
 ): Promise<ChatStreamResult> {
-  await gw.connect()
-  await channel.ensure()
+  const ownDeadline = opts.deadline ? undefined : createMuseTurnDeadline(opts)
+  const signal = opts.deadline ?? ownDeadline!.signal
+  const cleanup = new AbortController()
+  const working = AbortSignal.any([signal, cleanup.signal])
 
   const settleMs = opts.settleMs ?? 1500
   const counts: Record<string, number> = {}
   const texts = new Map<string, string>()
+  const liveTexts = new Map<string, { text: string; deltas: Array<{ seq: number; text: string }> }>()
+  const historyTexts = new Map<string, { text: string; seq: number }>()
+  const seenSequences = new Set<string>()
+  const earlyEvents: Array<{ event: MuseChatEvent; scoped: boolean }> = []
   const widgets = new Map<string, MuseOptionWidget[]>()
   const richWidgets = new Map<string, MuseRichWidget[]>()
+  const remoteTools = new Map<string, RemoteCardType>()
+  const toolMessages = new Map<string, string>()
   const tools = new Map<string, MuseToolCall[]>()
   const media = new Map<string, MuseMediaPart[]>()
+  const pendingMedia: MuseMediaPart[] = []
+  let pendingRichWidgets: MuseRichWidget[] = []
+  let pendingWidgetSeq = 0
   const order: string[] = []
   const doneIds = new Set<string>()
+  const finalTextIds = new Set<string>()
+  const richWidgetSequences = new Map<string, number>()
   let sessionId = input.sessionId ?? ''
+  let ackUserMessageId = ''
+  const turnStartedAtMs = Date.now()
   let started = false
+  let sending = false
+  let dispatched = false
+  let sharedTurnMatches = true
   let lastActivity = ''
   let settle!: () => void
   let fail!: (e: Error) => void
@@ -928,6 +316,7 @@ export async function streamChat(
     settle = a
     fail = b
   })
+  void finished.catch(() => undefined)
   let settleTimer: ReturnType<typeof setTimeout> | null = null
 
   const clearSettle = (): void => {
@@ -949,15 +338,42 @@ export async function streamChat(
     }, settleMs)
   }
 
+  const mergeMediaList = (id: string, parts: MuseMediaPart[]): boolean => {
+    if (!parts.length) return false
+    const prev = media.get(id) ?? []
+    const seen = new Set(prev.map((x) => x.path))
+    const merged = [...prev]
+    let added = false
+    for (const part of parts) {
+      if (seen.has(part.path)) continue
+      seen.add(part.path)
+      merged.push(part)
+      added = true
+    }
+    if (added) media.set(id, merged)
+    return added
+  }
+
   const ensureBubble = (id: string): void => {
     if (!id) return
     if (!texts.has(id)) {
       texts.set(id, '')
       order.push(id)
     }
+    if (pendingMedia.length > 0) {
+      const drained = pendingMedia.splice(0, pendingMedia.length)
+      mergeMediaList(id, drained)
+    }
+    if (pendingRichWidgets.length) {
+      richWidgets.set(id, mergeRichWidgets(richWidgets.get(id), pendingRichWidgets))
+      if (pendingWidgetSeq) richWidgetSequences.set(id, Math.max(pendingWidgetSeq, richWidgetSequences.get(id) ?? 0))
+      pendingRichWidgets = []
+      pendingWidgetSeq = 0
+    }
   }
 
   const pushUpdate = (id: string, done: boolean): void => {
+    if (working.aborted) return
     onUpdate({
       messageId: id,
       text: texts.get(id) ?? '',
@@ -970,24 +386,45 @@ export async function streamChat(
   }
 
   const mine = (p: Record<string, unknown>): boolean => {
-    const s = str(p['session_id'])
-    if (sessionId) return !s || s === sessionId
-    const ctx = obj(p['chat_context'])
-    return !str(ctx['device_id']) || str(ctx['device_id']) === input.nodeId
+    const session = museEventSessionId(p)
+    if (session && sessionId && session !== sessionId) return false
+    const device = chatEventDeviceId(p)
+    return Boolean(sessionId) || !device || device === input.nodeId
   }
 
-  const applyMedia = (id: string, p: Record<string, unknown>): void => {
-    const parsed = parseMediaParts(p)
-    if (!parsed.length) return
-    const prev = media.get(id) ?? []
-    const seen = new Set(prev.map((x) => x.path))
-    const merged = [...prev]
-    for (const part of parsed) {
-      if (seen.has(part.path)) continue
-      seen.add(part.path)
-      merged.push(part)
+  const ownsUserMessage = (p: Record<string, unknown>): boolean => Boolean(ackUserMessageId) &&
+    chatUserMessageId(p) === ackUserMessageId
+
+  const appendLiveText = (id: string, chunk: string, seq: number): void => {
+    const live = liveTexts.get(id) ?? { text: '', deltas: [] }
+    live.text += chunk
+    live.deltas.push({ seq, text: chunk })
+    liveTexts.set(id, live)
+    const history = historyTexts.get(id)
+    // A sequenced snapshot covers all deltas through that sequence. When no
+    // sequence is available, keep both candidates until the completed text arrives.
+    if (history?.seq && seq > history.seq) {
+      history.text += chunk
+      history.seq = seq
     }
-    media.set(id, merged)
+    texts.set(id, history?.seq ? history.text : mergeMonotonic(live.text, history?.text ?? ''))
+  }
+
+  const applyMedia = (id: string, p: Record<string, unknown>): boolean => {
+    const parsed = parseMediaParts(p)
+    if (!parsed.length) return false
+    const target = id || order[order.length - 1] || ''
+    if (!target) {
+      const seen = new Set(pendingMedia.map((x) => x.path))
+      for (const part of parsed) {
+        if (!seen.has(part.path)) {
+          seen.add(part.path)
+          pendingMedia.push(part)
+        }
+      }
+      return false
+    }
+    return mergeMediaList(target, parsed)
   }
 
   const upsertTool = (id: string, tool: MuseToolCall): void => {
@@ -995,132 +432,197 @@ export async function streamChat(
     const idx = prev.findIndex((t) => t.id === tool.id || t.name === tool.name)
     if (idx >= 0) {
       const next = [...prev]
-      next[idx] = { ...prev[idx]!, ...tool, id: prev[idx]!.id }
+      const previous = prev[idx]!
+      next[idx] = {
+        ...previous,
+        ...tool,
+        id: previous.id,
+        name: tool.name === 'tool_call' ? previous.name : tool.name,
+        toolType: tool.toolType ?? previous.toolType,
+        summary: tool.summary ?? previous.summary
+      }
       tools.set(id, next)
     } else {
       tools.set(id, [...prev, tool])
     }
   }
 
-  const applyWidgets = (id: string, p: Record<string, unknown>): void => {
+  const applyWidgets = (id: string, p: Record<string, unknown>, eventName?: string, seq = 0): boolean => {
     const parsed = parseOptionWidgets(p)
-    const rich = parseRichWidgets(p)
-    if (!parsed.length && !rich.length) return
-    ensureBubble(id || order[order.length - 1] || '')
+    const rich = parseRichWidgets(p, eventName, remoteTools)
+    if (!parsed.length && !rich.length) return false
     const target = id || order[order.length - 1]
-    if (!target) return
+    if (!target) {
+      pendingRichWidgets = mergeRichWidgets(pendingRichWidgets, rich)
+      if (rich.length) pendingWidgetSeq = Math.max(seq, pendingWidgetSeq)
+      return false
+    }
+    ensureBubble(target)
     if (parsed.length) widgets.set(target, parsed)
-    if (rich.length) richWidgets.set(target, rich)
-    pushUpdate(target, doneIds.has(target))
+    if (rich.length) {
+      const existing = richWidgets.get(target)
+      const latestSeq = richWidgetSequences.get(target) ?? 0
+      richWidgets.set(target, existing && seq > 0 && seq < latestSeq ? mergeRichWidgets(rich, existing) : mergeRichWidgets(existing, rich))
+      if (seq > latestSeq) richWidgetSequences.set(target, seq)
+    }
+    return true
   }
 
-  const completeBubble = (id: string, p: Record<string, unknown>): void => {
+  const completeBubble = (id: string, p: Record<string, unknown>, seq: number): void => {
     if (!id) return
     ensureBubble(id)
     if (doneIds.has(id)) {
-      applyWidgets(id, p)
+      const changedWidgets = applyWidgets(id, p, undefined, seq)
+      const addedMedia = applyMedia(id, p)
+      const nextText = finalTextIds.has(id) ? '' : assistantTextFromPayload(p)
+      if (nextText) {
+        texts.set(id, nextText)
+        finalTextIds.add(id)
+      }
+      if (addedMedia || nextText || changedWidgets) pushUpdate(id, true)
       return
     }
-    const status = str(p['status'])
-    if (status && status !== 'completed' && status !== 'complete' && status !== 'done' && status !== 'finished') {
+    const status = p['status']
+    if (typeof status === 'string' && status && status !== 'completed' && status !== 'complete' && status !== 'done' && status !== 'finished') {
       if (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted') {
         doneIds.add(id)
-        applyWidgets(id, p)
+        applyWidgets(id, p, undefined, seq)
+        applyMedia(id, p)
         pushUpdate(id, true)
         armSettleIfIdle()
       }
       return
     }
-    const final = mergeMonotonic(texts.get(id) ?? '', assistantTextFromPayload(p))
-    texts.set(id, final)
+    const final = assistantTextFromPayload(p)
+    if (final) {
+      texts.set(id, final)
+      finalTextIds.add(id)
+    }
     doneIds.add(id)
-    applyWidgets(id, p)
+    applyWidgets(id, p, undefined, seq)
     applyMedia(id, p)
     pushUpdate(id, true)
     armSettleIfIdle()
   }
 
-  const onEvent = (e: MuseChatEvent): void => {
-    if (gapTimer) {
-      clearTimeout(gapTimer)
-      gapTimer = null
-    }
+  const onEvent = (e: MuseChatEvent, scoped = false): void => {
+    if (working.aborted || !sending) return
     const p = e.payload
+    const toolEvent = isMuseToolEvent(e.name)
+    const remoteEvent = REMOTE_EVENT.test(e.name)
     const watched =
       e.name.startsWith('delta.') ||
       e.name === 'message.user' ||
       e.name === 'agent.status' ||
       e.name === 'message.assistant' ||
-      e.name === 'tool_call.started' ||
-      e.name === 'tool_call.completed'
-    if (!watched) return
-    if (e.name !== 'agent.status' && !mine(p)) return
+      toolEvent || remoteEvent ||
+      /presentation|attachment|media|artifact/i.test(e.name)
+    if (!watched || !mine(p)) return
+    if (!started) {
+      if (earlyEvents.length < 512) earlyEvents.push({ event: e, scoped })
+      return
+    }
+    const id = assistantMessageId(p)
+    const parentId = chatParentMessageId(p)
+    if (e.name === 'message.user') {
+      if (!scoped) {
+        // An unqualified user event may belong to another session on this account.
+        if (ownsUserMessage(p)) sharedTurnMatches = true
+        else if (!museEventSessionId(p) || museEventSessionId(p) === sessionId) {
+          sharedTurnMatches = false
+          pendingMedia.length = 0
+          pendingRichWidgets = []
+          pendingWidgetSeq = 0
+        }
+      }
+      if (ownsUserMessage(p) && !sessionId) {
+        sessionId = museEventSessionId(p)
+        if (sessionId) input.onSessionId?.(sessionId)
+      }
+      return
+    }
+    if (e.name !== 'agent.status' && !scoped && parentId && parentId !== ackUserMessageId && !texts.has(id)) return
+    if (!scoped && e.name !== 'agent.status' && !sessionId && (!parentId || parentId !== ackUserMessageId)) return
+    if (!scoped && !sharedTurnMatches && !texts.has(id) && (!parentId || e.name === 'agent.status')) return
+    if (remoteEvent && !scoped && !museEventSessionId(p) && !parentId && (!id || !texts.has(id))) return
+    if (!sessionId && e.name !== 'agent.status' && (scoped || parentId === ackUserMessageId)) {
+      sessionId = museEventSessionId(p)
+      if (sessionId) input.onSessionId?.(sessionId)
+    }
+    if (e.seq > 0) {
+      const key = `${e.seq}:${e.name}:${id}`
+      if (seenSequences.has(key)) return
+      seenSequences.add(key)
+    }
     counts[e.name] = (counts[e.name] ?? 0) + 1
-    const id = str(p['message_id'])
+    const updateWidgets = (target: string): boolean => applyWidgets(target, p, e.name, e.seq)
+    if (toolEvent) {
+      const toolId = remoteToolId(p, e.name)
+      const target = id || (toolId ? toolMessages.get(toolId) : undefined) || order.at(-1) || ''
+      if (toolId && target) toolMessages.set(toolId, target)
+      updateWidgets(target)
+      applyMedia(target, p)
+      if (target) {
+        ensureBubble(target)
+        const tool = parseToolCall(e.name, p, target)
+        if (tool) upsertTool(target, tool)
+        pushUpdate(target, doneIds.has(target))
+      }
+      if (target && doneIds.has(target)) armSettleIfIdle()
+      else clearSettle()
+      return
+    }
     switch (e.name) {
-      case 'message.user':
-        started = true
-        if (!sessionId) sessionId = str(p['session_id'])
-        clearSettle()
-        break
       case 'delta.message_start':
         if (!started) break
         if (!id) break
         ensureBubble(id)
+        updateWidgets(id)
         clearSettle()
         pushUpdate(id, false)
         break
       case 'delta.text_append': {
-        if (!started || !id) break
+        if (!id || doneIds.has(id)) break
         ensureBubble(id)
-        const next = texts.get(id)! + str(p['text'])
-        texts.set(id, next)
+        const chunk = p['text']
+        appendLiveText(id, typeof chunk === 'string' ? chunk : '', e.seq)
         pushUpdate(id, false)
         break
       }
       case 'delta.placeholder': {
         if (!started || !id) break
         ensureBubble(id)
+        updateWidgets(id)
         if (!texts.get(id)) {
-          const placeholder = str(p['text'] || p['display_text'] || p['placeholder'])
+          const placeholder = chatPlaceholderText(p)
           if (placeholder) texts.set(id, placeholder)
         }
         clearSettle()
         pushUpdate(id, false)
         break
       }
-      case 'delta.presentation':
+      case 'delta.presentation': {
         if (!started) break
-        applyWidgets(id, p)
-        if (id) applyMedia(id, p)
-        // Presentation-carrier with no text still needs a bubble.
-        if (id) {
-          ensureBubble(id)
-          if (!texts.get(id)) {
+        const targetId = id || order[order.length - 1] || ''
+        updateWidgets(targetId)
+        if (targetId) {
+          ensureBubble(targetId)
+          applyMedia(targetId, p)
+          if (!texts.get(targetId)) {
             const t = assistantTextFromPayload(p)
-            if (t) texts.set(id, t)
+            if (t) texts.set(targetId, t)
           }
-          pushUpdate(id, doneIds.has(id))
+          pushUpdate(targetId, doneIds.has(targetId))
+        } else {
+          applyMedia('', p)
         }
         break
+      }
       case 'delta.message_done':
       case 'message.assistant': {
         if (!started) break
         if (!id) break
-        completeBubble(id, p)
-        break
-      }
-      case 'delta.tool_start':
-      case 'delta.tool_done':
-      case 'tool_call.started':
-      case 'tool_call.completed': {
-        if (!started || !id) break
-        ensureBubble(id)
-        const tool = parseToolCall(e.name, p, str(p['tool_id']) || id)
-        if (tool) upsertTool(id, tool)
-        applyMedia(id, p)
-        clearSettle()
-        pushUpdate(id, doneIds.has(id))
+        completeBubble(id, p, e.seq)
         break
       }
       case 'agent.status': {
@@ -1133,8 +635,17 @@ export async function streamChat(
         }
         break
       }
-      default:
+      default: {
+        // Catch-all for presentation / attachment / media / artifact events
+        if (!started) break
+        const targetId = id || order[order.length - 1] || ''
+        const changedWidgets = updateWidgets(targetId)
+        const added = applyMedia(targetId, p)
+        if ((changedWidgets || added) && targetId) {
+          pushUpdate(targetId, doneIds.has(targetId))
+        }
         break
+      }
     }
   }
 
@@ -1145,93 +656,136 @@ export async function streamChat(
   // gateway is back, backfill the in-flight reply from chat.history.
   let gapTimer: ReturnType<typeof setTimeout> | null = null
   let backfilling = false
-  let closed = false
-
-  const applyHistoryRows = (rows: HistoryRow[], afterUser = false): void => {
-    let take = rows
-    if (afterUser) {
-      // Prefer rows not already completed in this turn; still accept brand-new ids.
-      take = rows
-    }
-    for (const row of take) {
+  const applyHistoryRows = (rows: HistoryRow[]): void => {
+    for (const row of rows) {
+      if (working.aborted) return
       if (!row.id) continue
       ensureBubble(row.id)
-      const merged = mergeMonotonic(texts.get(row.id) ?? '', row.text)
+      const previous = texts.get(row.id) ?? ''
+      const prior = historyTexts.get(row.id)
+      const live = liveTexts.get(row.id)
+      let seq = row.seq ?? 0
+      let snapshot = row.text
+      if (!row.completed && seq && snapshot && live) {
+        for (const delta of live.deltas) {
+          if (delta.seq <= seq) continue
+          snapshot += delta.text
+          seq = delta.seq
+        }
+      }
+      if (snapshot && (!prior || !prior.seq || seq >= prior.seq)) {
+        historyTexts.set(row.id, { text: mergeMonotonic(prior?.text ?? '', snapshot), seq })
+      }
+      const history = historyTexts.get(row.id)?.text ?? ''
+      const authoritative = row.completed && row.text && (!prior?.seq || !row.seq || row.seq >= prior.seq)
+      const merged = authoritative ? row.text
+        : doneIds.has(row.id) ? previous : mergeMonotonic(live?.text ?? previous, history)
+      if (authoritative) finalTextIds.add(row.id)
+      let changed = false
       if (merged !== texts.get(row.id)) {
         texts.set(row.id, merged)
-        pushUpdate(row.id, false)
+        changed = true
       }
       if (row.widgets?.length) {
         widgets.set(row.id, row.widgets)
+        changed = true
+      }
+      if (row.richWidgets?.length) {
+        const liveWidgets = richWidgets.get(row.id)
+        const older = liveWidgets && row.seq && row.seq < (richWidgetSequences.get(row.id) ?? 0)
+        richWidgets.set(row.id, older ? mergeRichWidgets(row.richWidgets, liveWidgets) : mergeRichWidgets(liveWidgets, row.richWidgets))
+        changed = true
+      }
+      if (row.media?.length && mergeMediaList(row.id, row.media)) {
+        changed = true
       }
       if (row.completed && !doneIds.has(row.id)) {
         doneIds.add(row.id)
         pushUpdate(row.id, true)
-      } else if (row.widgets?.length) {
+      } else if (changed) {
         pushUpdate(row.id, doneIds.has(row.id))
       }
     }
   }
 
+  const clearGap = (): void => {
+    if (gapTimer) {
+      clearTimeout(gapTimer)
+      gapTimer = null
+    }
+  }
+
+  let historyRead: Promise<void> | undefined
+  const recoverHistory = (): Promise<void> => {
+    if (historyRead) return historyRead
+    const read = recoverHistoryOnce().finally(() => {
+      if (historyRead === read) historyRead = undefined
+    })
+    historyRead = read
+    return read
+  }
+
+  const recoverHistoryOnce = async (): Promise<void> => {
+    if (working.aborted || !started || !sessionId || !gw.isReady()) return
+    const hist = await abortable(working, () => gw.request('chat.history', { session_id: sessionId, limit: 50 }, 5_000, working))
+    if (working.aborted) return
+    applyHistoryRows(historyAssistantsAfterTurn(hist, {
+      ackUserMessageId,
+      knownAssistantIds: new Set(order),
+      turnStartedAtMs
+    }))
+  }
+
   const backfill = async (): Promise<void> => {
-    if (backfilling) return
+    if (backfilling || !started) return
     backfilling = true
     try {
-      while (!closed && sessionId && (order.some((id) => !doneIds.has(id)) || (lastActivity && !isMuseIdleActivity(lastActivity)))) {
-        await new Promise((r) => setTimeout(r, 2000))
-        if (closed || !gw.isReady()) continue
-        let hist: unknown
-        try {
-          hist = await gw.request('chat.history', { session_id: sessionId, limit: 50 })
-        } catch {
-          continue
-        }
-        const rows = historyAssistants(hist)
-        if (gapTimer) {
-          clearTimeout(gapTimer)
-          gapTimer = null
-        }
-        applyHistoryRows(rows)
+      await delay(400, undefined, { signal: working })
+      while (!working.aborted && gw.isReady()) {
+        await recoverHistory().catch(() => undefined)
+        if (working.aborted) return
         if (order.length && order.every((id) => doneIds.has(id)) && isMuseIdleActivity(lastActivity)) {
           settle()
           return
         }
+        if (!order.some((id) => !doneIds.has(id)) && isMuseIdleActivity(lastActivity)) return
+        await delay(2000, undefined, { signal: working })
       }
+    } catch {
+      /* The turn ended during the retry delay. */
     } finally {
       backfilling = false
     }
   }
 
-  const reconcileFinal = async (): Promise<void> => {
-    if (!sessionId || !gw.isReady()) return
-    try {
-      const hist = await gw.request('chat.history', { session_id: sessionId, limit: 50 })
-      applyHistoryRows(historyAssistants(hist), true)
-    } catch {
-      /* best-effort */
-    }
+  const onResumed = (): void => {
+    clearGap()
+    void backfill()
   }
-
-  const onPhase = (p: string): void => {
-    if (p === 'ready' && gapTimer) void backfill()
-  }
-  gw.on('phase', onPhase)
   const onEnded = (): void => {
-    if (gapTimer) return
-    gapTimer = setTimeout(() => fail(new Error('Muse gateway did not recover mid-reply')), opts.recoverMs ?? 60_000)
-  }
-  channel.on('event', onEvent)
-  channel.on('ended', onEnded)
-  const onAbort = (): void => {
-    if (opts.signal?.reason !== MUSE_STREAM_SUPERSEDED) {
-      void gw.request('chat.cancel', sessionId ? { session_id: sessionId } : {}).catch(() => undefined)
+    if (!gapTimer) {
+      gapTimer = setTimeout(() => fail(new Error('Muse gateway did not recover mid-reply')), opts.recoverMs ?? 60_000)
     }
-    settle()
   }
-  opts.signal?.addEventListener('abort', onAbort, { once: true })
-  const timer = setTimeout(settle, opts.timeoutMs ?? 600_000)
+  let sendHandle: SubscriptionHandle | undefined
+  let sendHandleReleased = false
+  const cancelUpstream = (id: string): void => {
+    if (!id || input.canCancel?.() === false) return
+    void gw.request('chat.cancel', { session_id: id }, 5_000).catch(() => undefined)
+  }
+  const onAbort = (): void => {
+    if (isMuseStop(signal) && dispatched && sessionId) cancelUpstream(sessionId)
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
   let ack: Record<string, unknown> = {}
   try {
+    await abortable(signal, () => gw.connect())
+    await abortable(signal, () => channel.ensure())
+    const beforeSend = input.beforeSend
+    if (beforeSend) await abortable(signal, () => beforeSend(signal))
+    channel.on('event', onEvent)
+    channel.on('ended', onEnded)
+    channel.on('resumed', onResumed)
     const params: Record<string, unknown> = {
       items: buildChatStreamItems(input.text, input.items),
       node_id: input.nodeId,
@@ -1239,27 +793,60 @@ export async function streamChat(
     }
     if (input.sessionId) params['session_id'] = input.sessionId
     if (input.messageOrigin) params['message_origin'] = input.messageOrigin
-    const h = await gw.subscribe('chat.stream', params, () => undefined)
-    ack = await h.ack
-    input.onAck?.()
-    const r = obj(ack['result'])
-    const ackSession = str(ack['session_id']) || str(r['session_id'])
-    if (!sessionId && ackSession) sessionId = ackSession
+    sending = true
+    const h = await abortable(signal, async () => {
+      const handle = await gw.subscribe('chat.stream', params, (raw) => {
+        const event = chatEvent(raw)
+        if (event) onEvent(event, true)
+      }, signal, () => { dispatched = true })
+      sendHandle = handle
+      if (signal.aborted) releaseSendHandle(handle)
+      return handle
+    })
+    ack = await abortable(signal, () => h.ack)
+    const { sessionId: ackSession, userMessageId } = chatAckIds(ack)
+    ackUserMessageId = userMessageId
+    if (ack['ok'] === false || (!ackUserMessageId && !ackSession)) throw new Error('Muse did not acknowledge this send')
+    if (sessionId && ackSession && ackSession !== sessionId) throw new Error('Muse acknowledged a different chat session')
+    sessionId ||= ackSession
     started = true
-    await h.done.catch(() => undefined)
-    await finished
-    await reconcileFinal()
+    input.onAck?.(sessionId || undefined)
+    sharedTurnMatches = !earlyEvents.some(({ event, scoped }) => !scoped && event.name === 'message.user' && mine(event.payload))
+    for (const { event, scoped } of earlyEvents) onEvent(event, scoped)
+    earlyEvents.length = 0
+    await abortable(signal, () => Promise.all([h.done.catch(() => undefined), finished]))
+    await abortable(signal, recoverHistory).catch(() => signal.throwIfAborted())
+    for (const id of order) if (!doneIds.has(id)) pushUpdate(id, true)
+  } catch (error) {
+    if (signal.reason === MUSE_STREAM_SUPERSEDED) throw new Error('Muse turn superseded')
+    if (isMuseStop(signal)) throw new DOMException('Muse turn stopped', 'AbortError')
+    throw error
   } finally {
-    closed = true
-    gw.off('phase', onPhase)
-    clearTimeout(timer)
+    cleanup.abort()
+    signal.removeEventListener('abort', onAbort)
+    ownDeadline?.dispose()
     clearSettle()
-    if (gapTimer) clearTimeout(gapTimer)
+    clearGap()
     channel.off('event', onEvent)
     channel.off('ended', onEnded)
-    opts.signal?.removeEventListener('abort', onAbort)
+    channel.off('resumed', onResumed)
+    if (sendHandle) releaseSendHandle(sendHandle)
   }
-  for (const id of order) if (!doneIds.has(id)) pushUpdate(id, true)
+
+  function releaseSendHandle(handle: SubscriptionHandle): void {
+    if (sendHandleReleased) return
+    sendHandleReleased = true
+    if (isMuseStop(signal) && !sessionId) {
+      // A new session has no safe cancel target until this send's ACK arrives.
+      const lateAck = AbortSignal.timeout(30_000)
+      void abortable(lateAck, () => handle.ack).then((value) => {
+        cancelUpstream(chatAckSessionId(value))
+      }, () => undefined).finally(() => handle.cancel()).catch(() => undefined)
+    } else {
+      handle.cancel()
+    }
+  }
+
   const widgetsByMessageId: Record<string, MuseOptionWidget[]> = {}
   for (const [id, list] of widgets) widgetsByMessageId[id] = list
   const richWidgetsByMessageId: Record<string, MuseRichWidget[]> = {}
@@ -1288,21 +875,14 @@ export async function selectOptionWidget(
     widget: MuseOptionWidget
     selectedText: string
     optionIndex: number
+    onAck?: StreamChatInput['onAck']
+    onSessionId?: StreamChatInput['onSessionId']
+    canCancel?: StreamChatInput['canCancel']
   },
   onUpdate: (u: ChatStreamUpdate) => void,
-  opts?: { timeoutMs?: number; settleMs?: number; signal?: AbortSignal }
+  opts?: { timeoutMs?: number; settleMs?: number; signal?: AbortSignal; deadline?: AbortSignal }
 ): Promise<ChatStreamResult> {
   const mutationId = randomUUID()
-  try {
-    await gw.request('widgets.state.set', {
-      widget_id: input.widget.widgetId,
-      base_version: input.widget.baseVersion,
-      mutation_id: mutationId,
-      state: { selectedText: input.selectedText }
-    })
-  } catch {
-    // Best-effort; still send the chat turn.
-  }
   return streamChat(
     gw,
     channel,
@@ -1310,6 +890,15 @@ export async function selectOptionWidget(
       text: input.selectedText,
       nodeId: input.nodeId,
       sessionId: input.sessionId,
+      onAck: input.onAck,
+      onSessionId: input.onSessionId,
+      canCancel: input.canCancel,
+      beforeSend: (signal) => gw.request('widgets.state.set', {
+        widget_id: input.widget.widgetId,
+        base_version: input.widget.baseVersion,
+        mutation_id: mutationId,
+        state: { selectedText: input.selectedText }
+      }, undefined, signal).catch(() => undefined),
       messageOrigin: {
         kind: 'options_widget',
         widget_id: input.widget.widgetId,
@@ -1321,172 +910,4 @@ export async function selectOptionWidget(
     onUpdate,
     opts
   )
-}
-
-/**
- * Never shrink a streaming bubble: keep `prev` unless `next` is a longer
- * version of it (superset/continuation). Used for reconnect + backfill.
- */
-export function mergeMonotonic(prev: string, next: string): string {
-  if (!next) return prev
-  if (!prev) return next
-  if (next.length <= prev.length) return prev
-  if (next.startsWith(prev)) return next
-  // Longer but diverging (e.g. whitespace/markdown normalisation) — still a
-  // fuller copy of the reply, so take it; shorter copies are never taken.
-  return next
-}
-
-interface HistoryRow {
-  id: string
-  text: string
-  completed: boolean
-  widgets?: MuseOptionWidget[]
-  richWidgets?: MuseRichWidget[]
-}
-
-/** Assistant rows from chat.history (`{ok,result:{events|chat_events|messages}}`), oldest first. */
-export function historyAssistants(raw: unknown): HistoryRow[] {
-  let r = obj(raw)
-  if (r['ok'] !== undefined && r['result'] !== undefined) r = obj(r['result'])
-  const list = (r['chat_events'] ?? r['events'] ?? r['messages'] ?? r['items'] ?? (Array.isArray(raw) ? raw : [])) as unknown
-  if (!Array.isArray(list)) return []
-  const rows: Array<HistoryRow & { at: number }> = []
-  for (const item of list) {
-    const e = obj(item)
-    const p = obj(e['payload'])
-    const name = str(e['event_name']) || str(e['event']) || str(e['type'])
-    const role = str(e['role']) || str(p['role'])
-    const isPresentation = /presentation/i.test(name)
-    if (!/assistant/.test(name) && role !== 'assistant' && !isPresentation) continue
-    const mergedPayload = { ...e, ...p }
-    const text =
-      transcriptText(p) ||
-      transcriptText(e) ||
-      str(e['display_text']) ||
-      str(p['display_text']) ||
-      str(e['text']) ||
-      str(p['content']) ||
-      str(e['content'])
-    const status = (str(p['status']) || str(e['status'])).toLowerCase()
-    const w = parseOptionWidgets(mergedPayload)
-    const rw = parseRichWidgets(mergedPayload)
-    rows.push({
-      id: str(e['message_id']) || str(p['message_id']) || str(e['id']),
-      text,
-      completed: status === 'completed' || status === 'complete' || status === 'done' || status === 'finished' || (!status && Boolean(text || w.length)),
-      widgets: w.length ? w : undefined, richWidgets: rw.length ? rw : undefined,
-      at: Number(e['occurred_at_ms'] ?? e['created_at_ms'] ?? e['ts_ms'] ?? 0) || 0
-    })
-  }
-  rows.sort((a, b) => a.at - b.at)
-  return rows
-}
-
-export interface MuseHistoryMessage {
-  id: string
-  role: 'user' | 'bot'
-  text: string
-  createdAt: number
-  widgets?: MuseOptionWidget[]
-  richWidgets?: MuseRichWidget[]
-  tools?: MuseToolCall[]
-  media?: MuseMediaPart[]
-}
-
-function userTextFromPayload(p: Record<string, unknown>, e: Record<string, unknown>): string {
-  const direct = str(e['display_text'] || p['display_text'] || p['text'] || e['text'] || p['content'] || e['content'])
-  if (direct) return direct
-  const items = p['items'] ?? e['items']
-  if (Array.isArray(items)) {
-    const parts: string[] = []
-    for (const it of items) {
-      const o = obj(it)
-      const t = str(o['text'])
-      if (t) parts.push(t)
-    }
-    if (parts.length) return parts.join('\n')
-  }
-  const t = obj(p['transcript'] ?? e['transcript'])
-  const msgs = Array.isArray(t['messages']) ? t['messages'] : []
-  for (const m of msgs) {
-    const mm = obj(m)
-    if (mm['role'] && mm['role'] !== 'user') continue
-    const content = Array.isArray(mm['content']) ? mm['content'] : []
-    const parts: string[] = []
-    for (const c of content) {
-      const cc = obj(c)
-      if (typeof cc['text'] === 'string') parts.push(cc['text'] as string)
-    }
-    if (parts.length) return parts.join('\n')
-  }
-  return ''
-}
-
-/** Full conversation transcript from chat.history (both user and assistant turns), oldest first. */
-export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
-  let r = obj(raw)
-  if (r['ok'] !== undefined && r['result'] !== undefined) r = obj(r['result'])
-  const list = (r['chat_events'] ?? r['events'] ?? r['messages'] ?? r['items'] ?? (Array.isArray(raw) ? raw : [])) as unknown
-  if (!Array.isArray(list)) return []
-  const byId = new Map<string, MuseHistoryMessage & { seq: number }>()
-  let idx = 0
-  for (const item of list) {
-    idx += 1
-    const e = obj(item)
-    const p = obj(e['payload'])
-    const name = str(e['event_name']) || str(e['event']) || str(e['type'])
-    const roleRaw = str(e['role']) || str(p['role'])
-    const isUser = /message\.user/i.test(name) || roleRaw === 'user'
-    const isAssistant =
-      /assistant/i.test(name) ||
-      /message_done/i.test(name) ||
-      /presentation/i.test(name) ||
-      roleRaw === 'assistant'
-    if (!isUser && !isAssistant) continue
-    const rawId = str(e['message_id']) || str(p['message_id']) || str(e['id']) || `hist_${idx}`
-    const id = isUser ? `muse_user_${rawId}` : `muse_native_${rawId}`
-    const at = Number(e['occurred_at_ms'] ?? e['created_at_ms'] ?? e['ts_ms'] ?? p['created_at_ms'] ?? Date.now()) || Date.now()
-    const seq = Number(e['seq'] ?? idx) || idx
-    const mergedPayload = { ...e, ...p }
-    if (isUser) {
-      const text = userTextFromPayload(p, e)
-      if (!text) continue
-      const prev = byId.get(id)
-      byId.set(id, {
-        id,
-        role: 'user',
-        text: prev ? mergeMonotonic(prev.text, text) : text,
-        createdAt: prev?.createdAt ?? at,
-        seq: prev?.seq ?? seq
-      })
-    } else {
-      const text =
-        transcriptText(p) ||
-        transcriptText(e) ||
-        str(e['display_text']) ||
-        str(p['display_text']) ||
-        str(e['text']) ||
-        str(p['content']) ||
-        str(e['content'])
-      const w = parseOptionWidgets(mergedPayload)
-      const rw = parseRichWidgets(mergedPayload)
-      const m = parseMediaParts(mergedPayload)
-      if (!text && !w.length && !rw.length && !m.length) continue
-      const prev = byId.get(id)
-      byId.set(id, {
-        id,
-        role: 'bot',
-        text: prev ? mergeMonotonic(prev.text, text) : text,
-        createdAt: prev?.createdAt ?? at,
-        widgets: w.length ? w : prev?.widgets,
-        richWidgets: rw.length ? rw : prev?.richWidgets,
-        media: m.length ? m : prev?.media,
-        seq: prev?.seq ?? seq
-      })
-    }
-  }
-  const rows = [...byId.values()]
-  rows.sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.seq - b.seq))
-  return rows.map(({ seq: _seq, ...rest }) => rest)
 }

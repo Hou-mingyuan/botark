@@ -1,13 +1,24 @@
+import { nativeDisplayCopy } from '../nativeDisplayCopy'
 /**
  * Interactive Hark login via BrowserWindow + account persist partition.
  *
  * Opens app.hark.com/login (Continue with Google → auth.hark.com → Google).
- * Success: GET /api/auth/get-session returns a valid session. Cookies only
- * trigger a probe: they can appear before OAuth finishes or outlive a session.
+ * Account profile and session probes verify login. Cookie changes trigger
+ * another probe because OAuth can set cookies before the session is usable.
  * Never prints cookie/token values.
  */
 
-import { BrowserWindow, session as electronSession, shell } from 'electron'
+import { BrowserWindow, session as electronSession, shell, type WebContents } from 'electron'
+import { getAppWindowIcon } from '../appIcon'
+import {
+  attachGoogleOAuthWebContentsGuard,
+  buildGoogleFallbackBannerScript,
+  buildGoogleFirefoxCompatUa,
+  GOOGLE_BLOCK_CHECK_SCRIPT,
+  installGoogleOAuthHeaderGuard,
+  isGoogleBlockedOrPasskeyText,
+  setGoogleFirefoxCompatMode
+} from '../googleOAuthUaGuard'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { partitionForAccount } from '../webContentsViewManager'
 import {
@@ -15,6 +26,7 @@ import {
   HARK_LOGIN_URL,
   listSessionCookieNames,
   looksLikeSessionCookie,
+  withHarkCredentials,
   type HarkAuthSession
 } from './harkClient'
 import { probeHarkSession } from './harkSession'
@@ -23,6 +35,13 @@ const ALLOWED_HOST =
   /^(?:[\w-]+\.)*(?:hark\.com|google\.com|googleusercontent\.com|gstatic\.com|googleapis\.com|youtube\.com|chromiumapp\.org|apple\.com|icloud\.com|cloudflare\.com)$/i
 
 const loginWindows = new Map<string, BrowserWindow>()
+type HarkLoginResult = { session: HarkAuthSession; cookieNames: string[] }
+interface HarkLoginAttempt {
+  cleanup?: () => void
+  checking?: Promise<void>
+  closing?: boolean
+}
+const loginAttempts = new Map<string, HarkLoginAttempt>()
 
 export type HarkLoginSuccess = {
   accountId: string
@@ -56,23 +75,41 @@ function emit(event: HarkLoginEvent): void {
 }
 
 function hostAllowed(url: string): boolean {
+  if (!url || url === 'about:blank') return true
   try {
-    const host = new URL(url).hostname
-    return ALLOWED_HOST.test(host)
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return ALLOWED_HOST.test(parsed.hostname)
   } catch {
     return false
   }
 }
 
-async function probeSignedIn(accountId: string): Promise<{
-  session: HarkAuthSession
-  cookieNames: string[]
-} | null> {
-  const probe = await probeHarkSession(accountId)
-  if (!('signedIn' in probe)) {
-    return { session: probe.session, cookieNames: await listSessionCookieNames(accountId) }
+async function probeSignedIn(accountId: string): Promise<HarkLoginResult | null> {
+  return withHarkCredentials(accountId, async () => {
+    try {
+      const probe = await probeHarkSession(accountId)
+      if (!('signedIn' in probe)) {
+        return { session: probe.session, cookieNames: await listSessionCookieNames(accountId) }
+      }
+    } catch { /* A transient error can be retried by the login window. */ }
+    return null
+  })
+}
+
+function settleLogin(accountId: string, attempt: HarkLoginAttempt, hit: HarkLoginResult | null, silent = false): void {
+  if (loginAttempts.get(accountId) !== attempt) return
+  loginAttempts.delete(accountId)
+  const win = loginWindows.get(accountId)
+  if (!silent) {
+    if (hit) emit({
+      accountId, signedIn: true, ...extractHandle(hit.session), sessionCookieNames: hit.cookieNames
+    })
+    else emit({ accountId, signedIn: false, windowClosed: true })
   }
-  return null
+  attempt.cleanup?.()
+  if (loginWindows.get(accountId) === win) loginWindows.delete(accountId)
+  if (win && !win.isDestroyed()) win.destroy()
 }
 
 export async function openHarkLoginWindow(accountId: string, parent?: BrowserWindow): Promise<void> {
@@ -82,42 +119,43 @@ export async function openHarkLoginWindow(accountId: string, parent?: BrowserWin
     existing.focus()
     return
   }
+  const previous = loginAttempts.get(accountId)
+  if (previous && !previous.closing) return
+  const attempt: HarkLoginAttempt = {}
+  loginAttempts.set(accountId, attempt)
+  const current = () => loginAttempts.get(accountId) === attempt
 
   // Enforce per-account proxy BEFORE probing session or loading app.hark.com/login (fail-closed).
-  await applyProxyToPartition(accountId)
+  try {
+    await applyProxyToPartition(accountId)
+  } catch (error) {
+    settleLogin(accountId, attempt, null, true)
+    throw error
+  }
+  if (!current()) return
 
   // Already signed in on this partition?
   const already = await probeSignedIn(accountId)
+  if (!current()) return
   if (already) {
-    const { handle, displayName } = extractHandle(already.session)
-    emit({
-      accountId,
-      signedIn: true,
-      handle,
-      displayName,
-      sessionCookieNames: already.cookieNames
-    })
+    settleLogin(accountId, attempt, already)
     return
   }
 
   const partition = partitionForAccount(accountId)
   const ses = electronSession.fromPartition(partition)
-  const cleanUa = ses
-    .getUserAgent()
-    .replace(/\s+Electron\/[\d.]+/gi, '')
-    .replace(/\s+(?:BotArk|BotHub)\/[\d.a-z-]+/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-  ses.setUserAgent(cleanUa)
+  installGoogleOAuthHeaderGuard(ses)
 
+  const windowIcon = getAppWindowIcon()
   const win = new BrowserWindow({
     width: 1040,
     height: 780,
     minWidth: 720,
     minHeight: 560,
-    title: '使用 Hark 登录',
+    title: nativeDisplayCopy("使用 Hark 登录", "Sign in to Hark"),
     backgroundColor: '#f7f7f8',
     autoHideMenuBar: true,
+    ...(windowIcon ? { icon: windowIcon } : {}),
     parent: parent && !parent.isDestroyed() ? parent : undefined,
     webPreferences: {
       partition,
@@ -127,55 +165,170 @@ export async function openHarkLoginWindow(accountId: string, parent?: BrowserWin
       backgroundThrottling: false
     }
   })
-  win.webContents.setUserAgent(cleanUa)
   loginWindows.set(accountId, win)
 
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (hostAllowed(url)) {
-      void win.webContents.loadURL(url)
-      return { action: 'deny' }
+  const childPopups = new Set<BrowserWindow>()
+  const closeChildPopups = () => {
+    for (const child of childPopups) {
+      try {
+        if (!child.isDestroyed()) child.close()
+      } catch {
+        /* ignore */
+      }
     }
-    if (/^https?:\/\//.test(url)) void shell.openExternal(url)
-    return { action: 'deny' }
-  })
+    childPopups.clear()
+  }
 
-  win.webContents.on('will-navigate', (event, url) => {
-    if (!hostAllowed(url) && /^https?:\/\//.test(url)) {
-      event.preventDefault()
-      void shell.openExternal(url)
-    }
-  })
+  let handedOffToBrowser = false
+  let lastBlockCheckAt = 0
 
-  let settling = false
-
-  const finish = async (): Promise<void> => {
-    if (settling || win.isDestroyed()) return
-    const hit = await probeSignedIn(accountId)
-    if (!hit) return
-    settling = true
-    const { handle, displayName } = extractHandle(hit.session)
-    // Emit BEFORE close so add-bot advances to Name (same race Muse fixed).
-    emit({
-      accountId,
-      signedIn: true,
-      handle,
-      displayName,
-      sessionCookieNames: hit.cookieNames
-    })
+  const maybeShowGoogleFallbackBanner = async (wc: WebContents): Promise<void> => {
+    if (!current() || attempt.closing || wc.isDestroyed()) return
     try {
-      if (!win.isDestroyed()) win.close()
+      const currentUrl = wc.getURL()
+      if (!/^https:\/\/accounts\.(?:google|youtube)\.com\//i.test(currentUrl)) return
+      const now = Date.now()
+      if (now - lastBlockCheckAt < 150) return
+      lastBlockCheckAt = now
+      const bodyText = await wc.executeJavaScript(GOOGLE_BLOCK_CHECK_SCRIPT, true)
+      if (!current() || attempt.closing) return
+      if (!isGoogleBlockedOrPasskeyText(bodyText, currentUrl)) return
+      if (!handedOffToBrowser) {
+        handedOffToBrowser = true
+        void shell.openExternal(HARK_LOGIN_URL)
+      }
+      await wc.executeJavaScript(
+        buildGoogleFallbackBannerScript({
+          title: nativeDisplayCopy("Google 登录受限或需要通行密钥", "Google sign-in is restricted or requires a passkey."),
+          detail: nativeDisplayCopy("可尝试兼容模式重试，或在系统浏览器打开 Hark 登录后使用「粘贴凭据导入」。", "Retry here, or sign in to Hark in your browser. Browser sign-in alone does not connect BotArk; return to Add Bot to complete the account import."),
+          buttonLabel: nativeDisplayCopy("在系统浏览器打开", "Open in browser"),
+          actionUrl: 'botark-external://open',
+          secondaryActions: [
+            { label: nativeDisplayCopy("尝试兼容模式重试", "Retry in compatibility mode"), actionUrl: 'botark-action://retry-firefox-ua' },
+            { label: nativeDisplayCopy("返回 Hark 登录页", "Back to Hark sign-in"), actionUrl: 'botark-action://back-to-login' }
+          ]
+        }),
+        true
+      )
     } catch {
-      /* ignore */
+      /* ignore transient navigation states */
     }
   }
 
-  const onNav = (): void => {
-    void finish()
+  const attachNavigationGuards = (wc: WebContents, parentForChild: BrowserWindow) => {
+    attachGoogleOAuthWebContentsGuard(wc, ses)
+
+    const retryWithFirefoxUa = () => {
+      setGoogleFirefoxCompatMode(ses, true)
+      if (!wc.isDestroyed()) {
+        wc.setUserAgent(buildGoogleFirefoxCompatUa())
+        if (/^https:\/\/accounts\.(?:google|youtube)\.com\//i.test(wc.getURL())) {
+          void wc.loadURL(HARK_LOGIN_URL).catch(() => undefined)
+        } else {
+          wc.reload()
+        }
+      }
+    }
+
+    const backToLogin = () => {
+      setGoogleFirefoxCompatMode(ses, false)
+      closeChildPopups()
+      if (!win.isDestroyed()) {
+        void win.loadURL(HARK_LOGIN_URL).catch(() => undefined)
+      }
+    }
+
+    wc.setWindowOpenHandler(({ url }) => {
+      if (url === 'botark-external://open') {
+        void shell.openExternal(HARK_LOGIN_URL)
+        return { action: 'deny' }
+      }
+      if (url === 'botark-action://retry-firefox-ua') {
+        retryWithFirefoxUa()
+        return { action: 'deny' }
+      }
+      if (url === 'botark-action://back-to-login') {
+        backToLogin()
+        return { action: 'deny' }
+      }
+      if (hostAllowed(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 540,
+            height: 700,
+            title: nativeDisplayCopy("Hark 安全登录", "Hark secure sign-in"),
+            autoHideMenuBar: true,
+            ...(windowIcon ? { icon: windowIcon } : {}),
+            parent: parentForChild.isDestroyed() ? undefined : parentForChild,
+            webPreferences: {
+              partition,
+              sandbox: true,
+              contextIsolation: true,
+              nodeIntegration: false
+            }
+          }
+        }
+      }
+      if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+      return { action: 'deny' }
+    })
+
+    wc.on('will-navigate', (event, url) => {
+      if (url === 'botark-external://open') {
+        event.preventDefault()
+        void shell.openExternal(HARK_LOGIN_URL)
+        return
+      }
+      if (url === 'botark-action://retry-firefox-ua') {
+        event.preventDefault()
+        retryWithFirefoxUa()
+        return
+      }
+      if (url === 'botark-action://back-to-login') {
+        event.preventDefault()
+        backToLogin()
+        return
+      }
+      if (!hostAllowed(url) && /^https?:\/\//i.test(url)) {
+        event.preventDefault()
+        void shell.openExternal(url)
+      }
+    })
   }
-  win.webContents.on('did-finish-load', onNav)
-  win.webContents.on('did-navigate', onNav)
-  win.webContents.on('did-navigate-in-page', onNav)
-  win.webContents.on('did-redirect-navigation', onNav)
+
+  attachNavigationGuards(win.webContents, win)
+
+  const finish = (): void => {
+    if (!current() || attempt.checking) return
+    attempt.checking = probeSignedIn(accountId).then((hit) => {
+      if (current() && (hit || attempt.closing)) settleLogin(accountId, attempt, hit)
+    }).finally(() => { attempt.checking = undefined })
+  }
+
+  const onNav = (wc: WebContents): void => {
+    void finish()
+    void maybeShowGoogleFallbackBanner(wc)
+  }
+  win.webContents.on('did-finish-load', () => onNav(win.webContents))
+  win.webContents.on('did-navigate', () => onNav(win.webContents))
+  win.webContents.on('did-navigate-in-page', () => onNav(win.webContents))
+  win.webContents.on('did-redirect-navigation', () => onNav(win.webContents))
+
+  const trackChildWindow = (childWin: BrowserWindow) => {
+    childPopups.add(childWin)
+    attachNavigationGuards(childWin.webContents, childWin)
+    childWin.webContents.on('did-finish-load', () => onNav(childWin.webContents))
+    childWin.webContents.on('did-navigate', () => onNav(childWin.webContents))
+    childWin.webContents.on('did-navigate-in-page', () => onNav(childWin.webContents))
+    childWin.webContents.on('did-redirect-navigation', () => onNav(childWin.webContents))
+    childWin.webContents.on('did-create-window', (nested) => trackChildWindow(nested))
+    childWin.on('closed', () => {
+      childPopups.delete(childWin)
+      void finish()
+    })
+  }
+  win.webContents.on('did-create-window', trackChildWindow)
 
   const onCookie = (
     _event: unknown,
@@ -187,53 +340,66 @@ export async function openHarkLoginWindow(accountId: string, parent?: BrowserWin
   }
   ses.cookies.on('changed', onCookie)
 
-  win.on('closed', () => {
-    ses.cookies.off('changed', onCookie)
-    loginWindows.delete(accountId)
-    void (async () => {
-      if (settling) return
-      const hit = await probeSignedIn(accountId)
-      if (hit) {
-        const { handle, displayName } = extractHandle(hit.session)
-        emit({
-          accountId,
-          signedIn: true,
-          handle,
-          displayName,
-          sessionCookieNames: hit.cookieNames
-        })
-        return
-      }
-      emit({ accountId, signedIn: false, windowClosed: true })
-    })()
-  })
-
   const poll = setInterval(() => {
-    if (win.isDestroyed() || settling) {
+    if (win.isDestroyed() || !current()) {
       clearInterval(poll)
       return
     }
     void finish()
   }, 1200)
-  win.on('closed', () => clearInterval(poll))
+
+  attempt.cleanup = () => {
+    clearInterval(poll)
+    ses.cookies.off('changed', onCookie)
+    closeChildPopups()
+  }
+  win.on('closed', () => {
+    if (!current()) return
+    attempt.closing = true
+    if (loginWindows.get(accountId) === win) loginWindows.delete(accountId)
+    attempt.cleanup?.()
+    attempt.cleanup = undefined
+    finish()
+  })
 
   try {
     await win.loadURL(HARK_LOGIN_URL)
   } catch (error) {
-    console.error('[hark] openLogin load failed', error)
+    if (current() && !attempt.closing) console.error('[hark] openLogin load failed', error)
   }
 }
 
-export async function cancelHarkLogin(accountId: string): Promise<void> {
-  const win = loginWindows.get(accountId)
-  loginWindows.delete(accountId)
-  if (win && !win.isDestroyed()) win.destroy()
+export async function cancelHarkLogin(accountId: string, opts?: { clearIfEmpty?: boolean }): Promise<void> {
+  const attempt = loginAttempts.get(accountId)
+  if (attempt) {
+    settleLogin(accountId, attempt, null, true)
+  } else {
+    const win = loginWindows.get(accountId)
+    if (win) {
+      loginWindows.delete(accountId)
+      if (!win.isDestroyed()) win.destroy()
+    }
+  }
+  if (opts?.clearIfEmpty === false) return
   try {
-    const ses = electronSession.fromPartition(partitionForAccount(accountId))
-    await ses.clearStorageData()
+    const existingCookies = await listSessionCookieNames(accountId)
+    const alreadyValid = existingCookies.length > 0 && Boolean(await probeSignedIn(accountId))
+    if (!alreadyValid && !loginAttempts.has(accountId)) {
+      const ses = electronSession.fromPartition(partitionForAccount(accountId))
+      if (typeof ses?.clearStorageData === 'function') {
+        await ses.clearStorageData()
+      }
+    }
   } catch (error) {
     console.error('[hark] clear partition failed', error)
   }
+}
+
+export async function completeHarkCredentialImport(accountId: string, session: HarkAuthSession): Promise<void> {
+  const cookieNames = await listSessionCookieNames(accountId).catch(() => [])
+  const attempt = loginAttempts.get(accountId) ?? {}
+  loginAttempts.set(accountId, attempt)
+  settleLogin(accountId, attempt, { session, cookieNames })
 }
 
 export function hasOpenHarkLogin(accountId: string): boolean {

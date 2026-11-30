@@ -51,12 +51,38 @@ export const PLATFORMS: readonly PlatformDescriptor[] = [
     loginUrl: 'https://app.hark.com/login'
   },
   {
+    id: 'gemini',
+    name: 'Google Gemini',
+    description: 'Google 多模态助手 · 流式对话、搜索引用与本地会话历史',
+    availability: 'available',
+    monogram: 'Ge',
+    homeUrl: 'https://gemini.google.com/app',
+    loginUrl: 'https://aistudio.google.com/apikey'
+  },
+  {
     id: 'hermes',
     name: 'Hermes',
     description: 'Nous 开源智能体 · 直连本机或远程网关，支持流式与审批',
     availability: 'available',
     monogram: 'He',
     homeUrl: 'http://127.0.0.1:8642'
+  },
+  {
+    id: 'cue',
+    name: 'Cue',
+    description: 'Manus 个人智能体 · 多账号隔离、Agent 协同与云端沙盒',
+    availability: 'available',
+    monogram: 'Cu',
+    homeUrl: 'https://cue.im/',
+    loginUrl: 'https://cue.im/login'
+  },
+  {
+    id: 'ds-bot',
+    name: 'DS Bot',
+    description: 'DeepSeek Harness 开源智能体团队 · 多 Bot / 群聊同步、流式对话、审批与记忆',
+    availability: 'available',
+    monogram: 'DS',
+    homeUrl: 'http://127.0.0.1:8797/mcp'
   }
 ]
 

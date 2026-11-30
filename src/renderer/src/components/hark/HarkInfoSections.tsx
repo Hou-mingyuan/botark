@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { HarkProjects } from './HarkProjects'
+import { HarkScreenshot } from './HarkScreenshot'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Download, FileText, Globe, KeyRound, Monitor, ShieldAlert, Terminal } from 'lucide-react'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
@@ -6,6 +9,11 @@ import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
 import { TextInput } from '@/components/ui/Field'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { harkRpc } from '@adapters/hark/harkRequests'
+import { createId } from '@shared/id'
+import { currentHarkBrowser, harkScreenshotReference } from '@shared/harkBrowserPreview'
+import { asObj, str } from '@shared/parse'
+import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -32,12 +40,42 @@ async function callHark(
   return res.data
 }
 
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+function useHarkConnected(accountId: string): boolean {
+  return useBotStore((s) => {
+    const status = s.accounts[accountId]?.status
+    return status === 'online' || status === 'busy'
+  })
 }
 
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : v == null ? '' : String(v)
+function useHarkInspectorLifetime() {
+  const lifetime = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    lifetime.current = controller
+    return () => controller.abort()
+  }, [])
+  return lifetime
+}
+
+function useHarkSnapshot(accountId: string, sessionId: string | undefined) {
+  const lifetime = useHarkInspectorLifetime()
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
+
+  const snapshot = useCallback(async (signal: AbortSignal) => {
+    const hark = getBridge()?.hark
+    if (!hark?.rpc) return null
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    const requestId = createId('hark_snapshot')
+    const result = await harkRpc(hark, sessionId
+      ? { accountId, op: 'conversationSnapshot', conversationId: sessionId, requestId }
+      : { accountId, op: 'mainConversation', requestId }, AbortSignal.any([controller.signal, signal]))
+    if (!result.ok) throw new Error(result.message)
+    return result.data
+  }, [accountId, sessionId])
+  return { lifetime, snapshot }
 }
 
 function fmtTokens(n: number): string {
@@ -50,7 +88,8 @@ function fmtTokens(n: number): string {
  * 1. Hark Billing & Token Meters (`/billing/summary`, `/profile`)
  */
 export function HarkBillingSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useHarkConnected(accountId)
   const [summary, setSummary] = useState<Record<string, unknown> | null>(null)
   const [profile, setProfile] = useState<Record<string, unknown> | null>(null)
   const [loading, setLoading] = useState(false)
@@ -67,15 +106,15 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
       if (sumRaw && typeof sumRaw === 'object') setSummary(sumRaw as Record<string, unknown>)
       if (profRaw && typeof profRaw === 'object') setProfile(profRaw as Record<string, unknown>)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const plan = asObj(summary?.['plan'])
   const planName = str(plan?.['name'] ?? summary?.['tier'] ?? 'Hark Pro')
@@ -90,13 +129,13 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title="套餐与额度"
+      title={desktopCopy("套餐与额度", "Plan and quotas")}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
         {!summary && !profile ? (
-          <EmptyLine>{loading ? '正在加载用量…' : '登录后展示套餐与额度'}</EmptyLine>
+          <EmptyLine>{loading ? desktopCopy("正在加载用量…", "Loading Usage…") : desktopCopy("登录后展示套餐与额度", "Sign in to see your plan and quotas.")}</EmptyLine>
         ) : (
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
@@ -111,7 +150,7 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
             {dailyLimit > 0 && (
               <div>
                 <div className="flex justify-between text-[11.5px]">
-                  <span className="text-ink-secondary">今日额度</span>
+                  <span className="text-ink-secondary">{desktopCopy("今日额度", "Today’s quota")}</span>
                   <span className="tabular-nums text-ink">
                     {fmtTokens(dailyUsed)} / {fmtTokens(dailyLimit)} ({dailyPct}%)
                   </span>
@@ -125,7 +164,7 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
             {poolLimit > 0 && (
               <div>
                 <div className="flex justify-between text-[11.5px]">
-                  <span className="text-ink-secondary">周期额度</span>
+                  <span className="text-ink-secondary">{desktopCopy("周期额度", "Billing cycle quota")}</span>
                   <span className="tabular-nums text-ink">
                     {fmtTokens(poolUsed)} / {fmtTokens(poolLimit)} ({poolPct}%)
                   </span>
@@ -146,7 +185,8 @@ export function HarkBillingSection({ accountId }: { accountId: string }) {
  * 2. Hark Home Cards & Proactive Actions (`/home/cards`, `/act`, `/dismiss`, `/refresh`)
  */
 export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; botId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useHarkConnected(accountId)
   const sendMessage = useBotStore((s) => s.sendMessage)
   const [cards, setCards] = useState<
     Array<{
@@ -203,8 +243,8 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const dismissCard = async (id: string) => {
     setBusyId(id)
@@ -223,7 +263,7 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
 
   return (
     <Section
-      title="智能建议"
+      title={desktopCopy("智能建议", "Smart advice")}
       count={cards.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
@@ -239,18 +279,14 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
                   variant="primary"
                   disabled={busyId === c.id}
                   onClick={() => void sendMessage(botId, c.taskPrompt!)}
-                >
-                  执行
-                </Button>
+                >{desktopCopy("执行", "Run")}</Button>
               )}
               <Button
                 size="sm"
                 variant="ghost"
                 disabled={busyId === c.id}
                 onClick={() => void dismissCard(c.id)}
-              >
-                忽略
-              </Button>
+              >{desktopCopy("忽略", "Ignore")}</Button>
             </div>
           </div>
         ))}
@@ -264,46 +300,12 @@ export function HarkHomeCardsSection({ accountId, botId }: { accountId: string; 
  * (`/conversations`, `/conversations/clear`, `/search/messages`)
  */
 export function HarkConversationsSection({ accountId, botId }: { accountId: string; botId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
-  const connectAccount = useBotStore((s) => s.connectAccount)
+  useDesktopLocale()
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<Array<{ id: string; text: string }> | null>(null)
-  const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const [hint, setHint] = useState<string>()
-
-  const refresh = useCallback(async () => {
-    setLoading(true)
-    setError(undefined)
-    try {
-      await callHark(accountId, '/conversations')
-    } catch {
-      /* ignore */
-    } finally {
-      setLoading(false)
-    }
-  }, [accountId])
-
-  useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
-
-  const clearConversation = async () => {
-    setBusy(true)
-    setError(undefined)
-    setHint(undefined)
-    try {
-      await callHark(accountId, '/conversations/clear', { method: 'POST', body: {} })
-      useBotStore.setState((s) => ({ messages: { ...s.messages, [botId]: [] } }))
-      setHint('已清空当前会话上下文')
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const activeSessionId = useBotStore((s) => s.bots.find((b) => b.id === botId)?.activeSessionId)
 
   const runSearch = async () => {
     const q = query.trim()
@@ -340,24 +342,12 @@ export function HarkConversationsSection({ accountId, botId }: { accountId: stri
   }
 
   return (
-    <Section
-      title="会话与搜索"
-      action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
-    >
+    <Section title={desktopCopy("项目", "Projects")}>
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-ink-secondary">{hint}</p>}
+        <HarkProjects key={accountId} botId={botId} />
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
 
-        <div className="flex gap-1.5">
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void connectAccount(accountId)}>
-            同步消息
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void clearConversation()}>
-            清空上下文
-          </Button>
-        </div>
-
-        <div className="flex gap-1.5">
+        <div className="flex gap-1.5 pt-1">
           <TextInput
             value={query}
             onChange={(e) => {
@@ -367,20 +357,44 @@ export function HarkConversationsSection({ accountId, botId }: { accountId: stri
             onKeyDown={(e) => {
               if (e.key === 'Enter') void runSearch()
             }}
-            placeholder="搜索历史消息…"
+            placeholder={desktopCopy("搜索历史消息…", "Search for historical messages…")}
             aria-label="Search Hark messages"
             className="h-7 flex-1 text-[12px]"
           />
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runSearch()}>
-            搜索
-          </Button>
+          {activeSessionId && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true)
+                try {
+                  await callHark(accountId, '/conversations/clear', {
+                    method: 'POST',
+                    body: { conversationId: activeSessionId }
+                  })
+                  if (
+                    useBotStore.getState().bots.find((b) => b.id === botId)?.activeSessionId ===
+                    activeSessionId
+                  ) {
+                    useBotStore.setState((s) => ({ messages: { ...s.messages, [botId]: [] } }))
+                  }
+                } catch (e) {
+                  setError(cleanSidebarError(e))
+                } finally {
+                  setBusy(false)
+                }
+              }}
+              className="px-2 text-[11.5px]"
+            >{desktopCopy("清空", "Clear")}</Button>
+          )}
         </div>
 
         {hits && (
           <div className="rounded-lg border border-line bg-surface p-2">
-            <p className="mb-1 text-[11px] font-medium text-ink-secondary">搜索结果 ({hits.length})</p>
+            <p className="mb-1 text-[11px] font-medium text-ink-secondary">{desktopCopy("搜索结果 (", "Search results (")}{hits.length})</p>
             {hits.length === 0 ? (
-              <p className="text-ink-muted">无匹配消息</p>
+              <p className="text-ink-muted">{desktopCopy("无匹配消息", "No matching messages")}</p>
             ) : (
               <ul className="flex flex-col gap-1">
                 {hits.map((h) => (
@@ -402,7 +416,8 @@ export function HarkConversationsSection({ accountId, botId }: { accountId: stri
  * (`/scheduled-tasks`, `/scheduled-tasks/:id/pause`, `/resume`, `DELETE /scheduled-tasks/:id`)
  */
 export function HarkScheduledTasksSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useHarkConnected(accountId)
   const [tasks, setTasks] = useState<
     Array<{ id: string; title: string; schedule: string; paused: boolean }>
   >([])
@@ -442,8 +457,8 @@ export function HarkScheduledTasksSection({ accountId }: { accountId: string }) 
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const togglePause = async (id: string, paused: boolean) => {
     setBusyId(id)
@@ -475,14 +490,14 @@ export function HarkScheduledTasksSection({ accountId }: { accountId: string }) 
 
   return (
     <Section
-      title="定时任务"
+      title={desktopCopy("定时任务", "Scheduled tasks")}
       count={tasks.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
         {tasks.length === 0 ? (
-          <EmptyLine>暂无定时任务</EmptyLine>
+          <EmptyLine>{desktopCopy("暂无定时任务", "No scheduled tasks")}</EmptyLine>
         ) : (
           <ul className="flex flex-col gap-1.5">
             {tasks.map((task) => (
@@ -501,7 +516,7 @@ export function HarkScheduledTasksSection({ accountId }: { accountId: string }) 
                     disabled={busyId === task.id}
                     onClick={() => void togglePause(task.id, task.paused)}
                   >
-                    {task.paused ? '恢复' : '暂停'}
+                    {task.paused ? desktopCopy("恢复", "Restore") : desktopCopy("暂停", "Pause")}
                   </Button>
                   <Button
                     size="sm"
@@ -526,7 +541,8 @@ export function HarkScheduledTasksSection({ accountId }: { accountId: string }) 
  * (`/connectors`, `POST /connectors/link-sessions`, `/channel-bindings/list`, `/managed-credentials`)
  */
 export function HarkConnectorsSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useHarkConnected(accountId)
   const [connectors, setConnectors] = useState<
     Array<{
       id: string
@@ -603,15 +619,15 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
           .filter((x) => x.domain)
       )
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   /**
    * Exact payload from `DB0LnIrM.js` (`Q.handleConnect`) + `AD8nd0FV.js` (`l`):
@@ -635,16 +651,16 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
       const startUrl = str(o['startUrl'] ?? o['url'] ?? o['authUrl'] ?? c.setupUrl)
       if (startUrl && /^https?:\/\//i.test(startUrl)) {
         await getBridge()?.muse?.openHttps?.(startUrl)
-        setHint(`已在浏览器打开 ${c.displayName} 授权页，授权完成后点击刷新`)
+        setHint(desktopCopy("已在浏览器打开 {0} 授权页，授权完成后点击刷新", "Opened {0} authorization in your browser. Finish there, then refresh.", [(c.displayName)]))
       } else if (c.setupUrl) {
         await getBridge()?.muse?.openHttps?.(c.setupUrl)
-        setHint(`已在浏览器打开 ${c.displayName} 安装页`)
+        setHint(desktopCopy("已在浏览器打开 {0} 安装页", "Opened the {0} setup page in your browser.", [(c.displayName)]))
       }
       await refresh()
     } catch (err) {
       if (c.setupUrl) {
         await getBridge()?.muse?.openHttps?.(c.setupUrl)
-        setHint(`已打开 ${c.displayName} 安装页`)
+        setHint(desktopCopy("已打开 {0} 安装页", "Opened the {0} setup page.", [(c.displayName)]))
       } else {
         setError(err instanceof Error ? err.message : String(err))
       }
@@ -662,7 +678,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
         `/connectors/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(subAccountId)}`,
         { method: 'DELETE' }
       )
-      setHint('已断开连接器')
+      setHint(desktopCopy("已断开连接器", "Disconnected connector"))
       await refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -683,7 +699,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
       const url = str(o['url'] ?? o['startUrl'] ?? o['linkUrl'] ?? o['deepLink'])
       if (url && /^https?:\/\//i.test(url)) {
         await getBridge()?.muse?.openHttps?.(url)
-        setHint(`已打开 ${channel === 'slack' ? 'Slack' : 'Telegram'} 绑定链接`)
+        setHint(desktopCopy("已打开 {0} 绑定链接", "Opened the {0} link.", [(channel === 'slack' ? 'Slack' : 'Telegram')]))
       } else {
         setHint(JSON.stringify(res).slice(0, 120))
       }
@@ -712,7 +728,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
       setNewEmail('')
       setNewPassword('')
       setShowAddCred(false)
-      setHint('已保存站点托管凭据')
+      setHint(desktopCopy("已保存站点托管凭据", "Saved site hosting credentials."))
       await refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -740,16 +756,16 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title="连接器与频道"
+      title={desktopCopy("连接器与频道", "Connector & Channel")}
       count={connectedCount || undefined}
       flush={connectors.length > 0}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="px-3 pt-2 text-[12px] text-status-error">{error}</p>}
-      {hint && <p className="px-3 pt-2 text-[12px] text-ink-secondary">{hint}</p>}
+      {error && <p className="px-3 pt-2 text-[12px] text-status-error">{desktopNotice(error)}</p>}
+      {hint && <p className="px-3 pt-2 text-[12px] text-ink-secondary">{desktopNotice(hint)}</p>}
 
       {connectors.length === 0 ? (
-        <EmptyLine>暂无连接器</EmptyLine>
+        <EmptyLine>{desktopCopy("暂无连接器", "No connectors yet")}</EmptyLine>
       ) : (
         <ul className="divide-y divide-line">
           {connectors.map((c) => {
@@ -762,9 +778,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[13px] font-medium text-ink">{c.displayName}</span>
                       {c.connected && (
-                        <span className="rounded bg-status-online/12 px-1.5 text-[10px] leading-4 font-medium text-status-online-ink">
-                          已连接
-                        </span>
+                        <span className="rounded bg-status-online/12 px-1.5 text-[10px] leading-4 font-medium text-status-online-ink">{desktopCopy("已连接", "Connected")}</span>
                       )}
                     </div>
                     {firstAcc?.email && (
@@ -778,18 +792,14 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
                     variant="ghost"
                     disabled={busyId === c.id}
                     onClick={() => void disconnectProvider(c.id, firstAcc.accountId)}
-                  >
-                    断开
-                  </Button>
+                  >{desktopCopy("断开", "Disconnect")}</Button>
                 ) : (
                   <Button
                     size="sm"
                     variant="secondary"
                     disabled={busyId === c.id}
                     onClick={() => void connectProvider(c)}
-                  >
-                    连接
-                  </Button>
+                  >{desktopCopy("连接", "Connect")}</Button>
                 )}
               </li>
             )
@@ -821,8 +831,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
             Telegram
           </Button>
           <Button size="sm" variant="ghost" onClick={() => setShowAddCred((v) => !v)}>
-            <KeyRound className="size-3.5" /> 站点凭据
-          </Button>
+            <KeyRound className="size-3.5" />{desktopCopy(" 站点凭据", " Site credentials")}</Button>
         </div>
 
         {showAddCred && (
@@ -830,14 +839,14 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
             <TextInput
               value={newDomain}
               onChange={(e) => setNewDomain(e.target.value)}
-              placeholder="网站域名 (如 github.com)"
+              placeholder={desktopCopy("网站域名 (如 github.com)", "Site domain name (e. g. github.com)")}
               aria-label="Website domain"
               className="h-7 text-[12px]"
             />
             <TextInput
               value={newEmail}
               onChange={(e) => setNewEmail(e.target.value)}
-              placeholder="登录邮箱或账号"
+              placeholder={desktopCopy("登录邮箱或账号", "Email or username")}
               aria-label="Login email"
               className="h-7 text-[12px]"
             />
@@ -845,7 +854,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
               type="password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="登录密码"
+              placeholder={desktopCopy("登录密码", "Password")}
               aria-label="Login password"
               className="h-7 text-[12px]"
             />
@@ -854,9 +863,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
               variant="primary"
               disabled={busyId === 'add_cred' || !newDomain.trim() || !newEmail.trim() || !newPassword}
               onClick={() => void saveManagedCredential()}
-            >
-              保存凭据
-            </Button>
+            >{desktopCopy("保存凭据", "Save credentials")}</Button>
           </div>
         )}
 
@@ -877,9 +884,7 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
                   type="button"
                   onClick={() => void removeManagedCredential(cred.domain)}
                   className="shrink-0 text-status-error hover:underline"
-                >
-                  移除
-                </button>
+                >{desktopCopy("移除", "Remove")}</button>
               </li>
             ))}
           </ul>
@@ -892,8 +897,15 @@ export function HarkConnectorsSection({ accountId }: { accountId: string }) {
 /**
  * 6. Hark Computer & Live Agent Activity Window (`windows`, `panels`, `asks`, `/images/presign`, `/messages/tool-response`, `/messages/stop-tool`)
  */
-export function HarkComputerSection({ accountId, botId: _botId }: { accountId: string; botId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+export function HarkComputerSection({ accountId, botId }: { accountId: string; botId: string }) {
+  const sessionId = useBotStore((s) => s.bots.find((b) => b.id === botId)?.activeSessionId)
+  const connected = useHarkConnected(accountId)
+  return <HarkComputerInspector key={JSON.stringify([accountId, sessionId, connected])}
+    accountId={accountId} sessionId={sessionId} connected={connected} />
+}
+
+function HarkComputerInspector({ accountId, sessionId, connected }: { accountId: string; sessionId?: string; connected: boolean }) {
+  useDesktopLocale()
   const toggleWebSession = useBotStore((s) => s.toggleWebSession)
   const webSessionOpen = useBotStore((s) => s.webSessionOpen)
 
@@ -926,96 +938,76 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
       status: string
     }>
   >([])
-  const [presignedUrls, setPresignedUrls] = useState<Record<string, string>>({})
   const [askInput, setAskInput] = useState<Record<string, string>>({})
+  const [snapshotGeneration, setSnapshotGeneration] = useState(0)
+  const { lifetime, snapshot } = useHarkSnapshot(accountId, sessionId)
+  const refreshGeneration = useRef(0)
+  const actionGeneration = useRef(0)
 
   const refresh = useCallback(async () => {
-    const hark = getBridge()?.hark
-    if (!hark?.rpc) return
+    const signal = lifetime.current?.signal
+    if (!signal || signal.aborted) return
+    const generation = ++refreshGeneration.current
+    const current = () => !signal.aborted && refreshGeneration.current === generation
     setLoading(true)
     setError(undefined)
     try {
-      const res = await hark.rpc({ accountId, op: 'mainConversation' })
-      if (!res.ok || !res.data || typeof res.data !== 'object') return
-      const d = res.data as {
+      const data = await snapshot(signal)
+      if (!current()) return
+      const d = data as {
         conversationId?: string
         panels?: typeof panels
         asks?: typeof asks
       }
-      if (d.conversationId) setConversationId(d.conversationId)
-      const pList = Array.isArray(d.panels) ? d.panels : []
+      setConversationId(d?.conversationId ?? '')
+      const pList = Array.isArray(d?.panels) ? d.panels : []
+      const nextAsks = Array.isArray(d?.asks) ? d.asks : []
       setPanels(pList)
-      setAsks(Array.isArray(d.asks) ? d.asks : [])
-
-      // Presign any S3 screenshot keys via `POST /api/images/presign` `{ keys: [...] }`
-      const keys = pList.map((p) => p.screenshotKey).filter((k): k is string => Boolean(k))
-      if (keys.length > 0) {
-        const presignRaw = await callHark(accountId, '/images/presign', {
-          method: 'POST',
-          body: { keys }
-        }).catch(() => null)
-        const urlsObj = asObj(asObj(presignRaw)?.['urls'])
-        if (urlsObj) {
-          const map: Record<string, string> = {}
-          for (const [k, v] of Object.entries(urlsObj)) {
-            if (typeof v === 'string' && v) map[k] = v
-          }
-          setPresignedUrls((prev) => ({ ...prev, ...map }))
-        }
-      }
+      setAsks(nextAsks)
+      setAskInput((prev) => Object.fromEntries(nextAsks.flatMap(({ id }) => id in prev ? [[id, prev[id]!]] : [])))
+      setSnapshotGeneration(generation)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (current()) setError(cleanSidebarError(err))
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
-  }, [accountId])
+  }, [snapshot, lifetime])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
-  const stopTool = async (dispatchId: string) => {
-    if (!conversationId) return
-    setBusyId(dispatchId)
-    try {
-      await callHark(accountId, '/messages/stop-tool', {
-        method: 'POST',
-        body: { conversationId, dispatchId }
-      })
-      setHint('已停止该电脑/工具任务 (/messages/stop-tool)')
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusyId(undefined)
-    }
-  }
-
-  const submitToolResponse = async (ask: (typeof asks)[number], value: string) => {
-    if (!conversationId || !ask.requestId) return
-    setBusyId(ask.id)
+  const runToolAction = async (id: string, path: string, body: Record<string, unknown>, success: string) => {
+    const signal = lifetime.current?.signal
+    if (!conversationId || !signal || signal.aborted) return
+    const generation = ++actionGeneration.current
+    const current = () => !signal.aborted && actionGeneration.current === generation
+    setBusyId(id)
     setError(undefined)
     try {
-      await callHark(accountId, '/messages/tool-response', {
-        method: 'POST',
-        body: {
-          conversationId,
-          requestId: ask.requestId,
-          type: 'user_input',
-          dispatchId: ask.dispatchId,
-          value
-        }
-      })
-      setHint('已提交工具确认响应 (/messages/tool-response)')
+      await callHark(accountId, path, { body: { ...body, conversationId } })
+      if (!current()) return
+      setHint(success)
       await refresh()
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (current()) setError(cleanSidebarError(err))
     } finally {
-      setBusyId(undefined)
+      if (current()) setBusyId(undefined)
     }
   }
 
-  const activeBrowserPanel = [...panels].reverse().find((p) => p.screenshotUrl || (p.screenshotKey && presignedUrls[p.screenshotKey]) || p.liveViewUrl)
+  const stopTool = (dispatchId: string) =>
+    runToolAction(dispatchId, '/messages/stop-tool', { dispatchId }, desktopCopy("已停止该电脑/工具任务", "Stopped the computer/tool task"))
+
+  const submitToolResponse = (ask: (typeof asks)[number], value: string) => {
+    if (!ask.requestId) return
+    return runToolAction(ask.id, '/messages/tool-response', {
+      requestId: ask.requestId, type: 'user_input', dispatchId: ask.dispatchId, value
+    }, desktopCopy("已提交工具确认响应", "Submitted your response."))
+  }
+
+  const activeBrowserPanel = currentHarkBrowser(panels)
+  const screenshotGeneration = JSON.stringify([sessionId, conversationId, snapshotGeneration])
 
   return (
     <Section
@@ -1027,20 +1019,12 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
         <div className="relative overflow-hidden rounded-xl border border-line bg-ink/[0.03] p-3">
           {activeBrowserPanel ? (
             <div className="flex flex-col gap-2">
-              {(activeBrowserPanel.screenshotUrl ||
-                (activeBrowserPanel.screenshotKey && presignedUrls[activeBrowserPanel.screenshotKey])) && (
-                <img
-                  src={
-                    activeBrowserPanel.screenshotUrl ||
-                    (activeBrowserPanel.screenshotKey ? presignedUrls[activeBrowserPanel.screenshotKey] : '')
-                  }
-                  alt="Hark computer screen"
-                  className="max-h-52 w-full rounded-lg border border-line bg-black object-contain"
-                />
-              )}
+              <HarkScreenshot accountId={accountId} generation={screenshotGeneration}
+                screenshotKey={activeBrowserPanel.screenshotKey} screenshotUrl={activeBrowserPanel.screenshotUrl}
+                alt="Hark computer screen" className="max-h-52 w-full rounded-lg border border-line bg-black object-contain" />
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-[11.5px] text-ink-secondary">
-                  {activeBrowserPanel.url || activeBrowserPanel.title || activeBrowserPanel.kind}
+                  {activeBrowserPanel.label}
                 </span>
                 <span className="rounded-full bg-surface px-2 py-0.5 text-[10px] font-medium text-ink">
                   {activeBrowserPanel.status}
@@ -1054,8 +1038,8 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
                   <Monitor className="size-4" aria-hidden />
                 </span>
                 <div>
-                  <p className="text-[12.5px] font-medium text-ink">云端浏览器与终端</p>
-                  <p className="text-[11px] text-status-online-ink">就绪</p>
+                  <p className="text-[12.5px] font-medium text-ink">{desktopCopy("云端浏览器与终端", "Cloud Browser and Terminal")}</p>
+                  <p className="text-[11px] text-status-online-ink">{desktopCopy("就绪", "Ready")}</p>
                 </div>
               </div>
               <Button size="sm" variant="secondary" onClick={toggleWebSession}>
@@ -1065,8 +1049,8 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
           )}
         </div>
 
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-ink-secondary">{hint}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
+        {hint && <p className="text-ink-secondary">{desktopNotice(hint)}</p>}
 
         {asks.length > 0 && (
           <div className="flex flex-col gap-1.5">
@@ -1074,14 +1058,14 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
               <div key={ask.id} className="rounded-xl border border-status-attention/30 bg-status-attention/8 p-2.5">
                 <div className="flex items-center gap-1.5 font-medium text-ink">
                   <ShieldAlert className="size-4 text-status-attention" />
-                  <span>{ask.prompt || ask.displayHint || 'Hark 请求你的确认'}</span>
+                  <span>{ask.prompt || ask.displayHint || desktopCopy("Hark 请求你的确认", "Hark is asking for your confirmation")}</span>
                 </div>
                 {ask.domain && <p className="mt-0.5 font-mono text-[11px] text-ink-muted">{ask.domain}</p>}
                 <div className="mt-2 flex gap-1.5">
                   <TextInput
                     value={askInput[ask.id] ?? ''}
                     onChange={(e) => setAskInput((prev) => ({ ...prev, [ask.id]: e.target.value }))}
-                    placeholder="输入回复或直接点击允许…"
+                    placeholder={desktopCopy("输入回复或直接点击允许…", "Enter a response or click Allow…")}
                     aria-label="Tool response"
                     className="h-7 flex-1 text-[12px]"
                   />
@@ -1090,17 +1074,13 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
                     variant="primary"
                     disabled={busyId === ask.id}
                     onClick={() => void submitToolResponse(ask, askInput[ask.id]?.trim() || 'approved')}
-                  >
-                    允许
-                  </Button>
+                  >{desktopCopy("允许", "Allow")}</Button>
                   <Button
                     size="sm"
                     variant="ghost"
                     disabled={busyId === ask.id}
                     onClick={() => void submitToolResponse(ask, 'denied')}
-                  >
-                    拒绝
-                  </Button>
+                  >{desktopCopy("拒绝", "Deny")}</Button>
                 </div>
               </div>
             ))}
@@ -1110,7 +1090,7 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
         {panels.length > 0 && (
           <ul className="flex flex-col gap-1.5">
             {panels.map((p) => {
-              const imgUrl = p.screenshotUrl || (p.screenshotKey ? presignedUrls[p.screenshotKey] : undefined)
+              const reference = harkScreenshotReference(p.screenshotKey, p.screenshotUrl)
               return (
                 <li key={p.dispatchId} className="rounded-lg border border-line bg-surface p-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -1131,9 +1111,9 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
                       $ {p.command}
                     </pre>
                   )}
-                  {imgUrl && (
-                    <img
-                      src={imgUrl}
+                  {(reference.screenshotKey || reference.screenshotUrl) && (
+                    <HarkScreenshot
+                      {...reference} accountId={accountId} generation={screenshotGeneration}
                       alt={p.kind}
                       className="mt-2 max-h-36 w-full rounded border border-line object-contain"
                     />
@@ -1145,9 +1125,7 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
                         variant="ghost"
                         disabled={busyId === p.dispatchId}
                         onClick={() => void stopTool(p.dispatchId)}
-                      >
-                        停止任务
-                      </Button>
+                      >{desktopCopy("停止任务", "Stop the task")}</Button>
                     </div>
                   ) : null}
                 </li>
@@ -1163,8 +1141,15 @@ export function HarkComputerSection({ accountId, botId: _botId }: { accountId: s
 /**
  * 7. Hark Library / Artifacts & Files (`artifacts`, `/images/presign`, `/project/artifact`)
  */
-export function HarkLibrarySection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+export function HarkLibrarySection({ accountId, botId }: { accountId: string; botId: string }) {
+  const sessionId = useBotStore((s) => s.bots.find((b) => b.id === botId)?.activeSessionId)
+  const connected = useHarkConnected(accountId)
+  return <HarkLibraryInspector key={JSON.stringify([accountId, sessionId, connected])}
+    accountId={accountId} sessionId={sessionId} connected={connected} />
+}
+
+function HarkLibraryInspector({ accountId, sessionId, connected }: { accountId: string; sessionId?: string; connected: boolean }) {
+  useDesktopLocale()
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
   const [artifacts, setArtifacts] = useState<
     Array<{
@@ -1178,27 +1163,33 @@ export function HarkLibrarySection({ accountId }: { accountId: string }) {
   >([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
+  const { lifetime, snapshot } = useHarkSnapshot(accountId, sessionId)
+  const refreshGeneration = useRef(0)
+  const activeDownload = useRef<AbortController | null>(null)
+  useEffect(() => () => activeDownload.current?.abort(), [])
 
   const refresh = useCallback(async () => {
-    const hark = getBridge()?.hark
-    if (!hark?.rpc) return
+    const signal = lifetime.current?.signal
+    if (!signal || signal.aborted) return
+    const generation = ++refreshGeneration.current
+    const current = () => !signal.aborted && refreshGeneration.current === generation
     setLoading(true)
     setError(undefined)
     try {
-      const res = await hark.rpc({ accountId, op: 'mainConversation' })
-      if (!res.ok || !res.data || typeof res.data !== 'object') return
-      const d = res.data as { artifacts?: typeof artifacts }
-      setArtifacts(Array.isArray(d.artifacts) ? d.artifacts : [])
+      const data = await snapshot(signal)
+      if (!current()) return
+      const d = data as { artifacts?: typeof artifacts } | null
+      setArtifacts(Array.isArray(d?.artifacts) ? d.artifacts : [])
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (current()) setError(cleanSidebarError(err))
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
-  }, [accountId])
+  }, [snapshot, lifetime])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const previewArtifact = (a: (typeof artifacts)[number]) => {
     setActiveDocument({
@@ -1211,24 +1202,44 @@ export function HarkLibrarySection({ accountId }: { accountId: string }) {
   }
 
   const openOrDownload = async (a: (typeof artifacts)[number]) => {
-    if (a.downloadUrl && /^https?:\/\//i.test(a.downloadUrl)) {
-      await getBridge()?.muse?.openHttps?.(a.downloadUrl)
-      return
-    }
-    if (a.s3Key) {
+    const hark = getBridge()?.hark
+    activeDownload.current?.abort()
+    const request = new AbortController()
+    activeDownload.current = request
+    if (hark?.rpc) {
       try {
-        const raw = await callHark(accountId, '/images/presign', {
-          method: 'POST',
-          body: { keys: [a.s3Key] }
-        })
-        const urls = asObj(asObj(raw)?.['urls'])
-        const signed = urls ? str(urls[a.s3Key]) : ''
-        if (signed && /^https?:\/\//i.test(signed)) {
-          await getBridge()?.muse?.openHttps?.(signed)
+        const res = await harkRpc(hark, {
+          accountId,
+          op: 'downloadArtifact',
+          requestId: createId('hark_artifact'),
+          url: a.downloadUrl && /^https?:\/\//i.test(a.downloadUrl) ? a.downloadUrl : undefined,
+          fileId: a.s3Key || (!a.downloadUrl ? a.path : undefined),
+          name: a.name
+        }, request.signal)
+        if (request.signal.aborted) return
+        if (res.ok && res.data && typeof res.data === 'object') {
+          const d = res.data as { dataBase64: string; mimeType: string; filename?: string }
+          if (d.dataBase64) {
+            const bin = atob(d.dataBase64)
+            const bytes = new Uint8Array(new ArrayBuffer(bin.length))
+            for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+            const blob = new Blob([bytes], { type: d.mimeType || a.mimeType || 'application/octet-stream' })
+            const url = URL.createObjectURL(blob)
+            const link = document.createElement('a')
+            link.href = url
+            link.download = d.filename || a.name || 'artifact'
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(url), 2000)
+            return
+          }
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
+        if (request.signal.aborted) return
+        setError(cleanSidebarError(err))
       }
+    }
+    if (a.downloadUrl && /^https?:\/\//i.test(a.downloadUrl)) {
+      await getBridge()?.muse?.openHttps?.(a.downloadUrl)
     }
   }
 
@@ -1239,7 +1250,7 @@ export function HarkLibrarySection({ accountId }: { accountId: string }) {
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-1.5 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
         {artifacts.length === 0 ? (
           <EmptyLine>{t('Files the bot creates show up here')}</EmptyLine>
         ) : (
@@ -1258,12 +1269,9 @@ export function HarkLibrarySection({ accountId }: { accountId: string }) {
                 </button>
                 {(a.downloadUrl || a.s3Key) && (
                   <div className="flex shrink-0 items-center gap-1">
-                    <Button size="sm" variant="ghost" onClick={() => previewArtifact(a)}>
-                      预览
-                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => previewArtifact(a)}>{desktopCopy("预览", "Preview")}</Button>
                     <Button size="sm" variant="secondary" onClick={() => void openOrDownload(a)}>
-                      <Download className="size-3.5" /> 下载
-                    </Button>
+                      <Download className="size-3.5" />{desktopCopy(" 下载", " Download")}</Button>
                   </div>
                 )}
               </li>
@@ -1279,7 +1287,8 @@ export function HarkLibrarySection({ accountId }: { accountId: string }) {
  * 8. Hark Invite & Device Sessions (`/invite`, `/invite/claim`, `/sessions`)
  */
 export function HarkInviteAndSessionsSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useHarkConnected(accountId)
   const [inviteInfo, setInviteInfo] = useState<Record<string, unknown> | null>(null)
   const [claimCode, setClaimCode] = useState('')
   const [sessions, setSessions] = useState<
@@ -1316,15 +1325,15 @@ export function HarkInviteAndSessionsSection({ accountId }: { accountId: string 
         })
       )
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const claim = async () => {
     if (!claimCode.trim()) return
@@ -1337,7 +1346,7 @@ export function HarkInviteAndSessionsSection({ accountId }: { accountId: string 
         body: { code: claimCode.trim() }
       })
       setClaimCode('')
-      setHint('邀请码兑换成功')
+      setHint(desktopCopy("邀请码兑换成功", "Invitation code redeemed."))
       await refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -1362,13 +1371,13 @@ export function HarkInviteAndSessionsSection({ accountId }: { accountId: string 
 
   return (
     <Section
-      title="邀请与登录设备"
+      title={desktopCopy("邀请与登录设备", "Invitation and Login Devices")}
       count={sessions.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-ink-secondary">{hint}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
+        {hint && <p className="text-ink-secondary">{desktopNotice(hint)}</p>}
 
         {code && (
           <div className="flex items-center justify-between rounded-lg bg-hover/60 px-2.5 py-1.5">
@@ -1387,13 +1396,11 @@ export function HarkInviteAndSessionsSection({ accountId }: { accountId: string 
           <TextInput
             value={claimCode}
             onChange={(e) => setClaimCode(e.target.value)}
-            placeholder="输入邀请码…"
+            placeholder={desktopCopy("输入邀请码…", "Enter invitation code…")}
             aria-label="Hark invite code"
             className="h-7 flex-1 text-[12px]"
           />
-          <Button size="sm" variant="primary" disabled={busy || !claimCode.trim()} onClick={() => void claim()}>
-            兑换
-          </Button>
+          <Button size="sm" variant="primary" disabled={busy || !claimCode.trim()} onClick={() => void claim()}>{desktopCopy("兑换", "Redeem")}</Button>
         </div>
 
         {sessions.length > 0 && (
@@ -1405,14 +1412,12 @@ export function HarkInviteAndSessionsSection({ accountId }: { accountId: string 
               >
                 <div className="min-w-0">
                   <p className="truncate font-medium text-ink">
-                    {s.label} {s.isCurrent ? '· 当前设备' : ''}
+                    {s.label} {s.isCurrent ? desktopCopy("· 当前设备", "· This device") : ''}
                   </p>
                   {s.location && <p className="truncate text-[11px] text-ink-muted">{s.location}</p>}
                 </div>
                 {!s.isCurrent && (
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void revokeSession(s.id)}>
-                    移除
-                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void revokeSession(s.id)}>{desktopCopy("移除", "Remove")}</Button>
                 )}
               </li>
             ))}

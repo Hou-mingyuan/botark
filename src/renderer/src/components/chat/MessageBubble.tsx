@@ -1,13 +1,21 @@
-import { memo, useEffect, useState } from 'react'
-import { AlertCircle, Check, Clock3, Copy, CornerDownRight, Download, ExternalLink, FileText, Image as ImageIcon, KeyRound, Loader2, Maximize2, RotateCw, Wrench } from 'lucide-react'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { memo, useCallback, useMemo, useState } from 'react'
+import { AlertCircle, Check, Clock3, Copy, CornerDownRight, ExternalLink, FileText, Globe, KeyRound, Loader2, Maximize2, RotateCw, Wrench } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { formatBytes, formatClock } from '@/lib/format'
+import { formatClock } from '@/lib/format'
 import { useBotStore } from '@/store/botStore'
-import type { ChatMediaPart, ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
+import { SEND_STILL_PENDING_TEXT } from '@/store/delivery'
+import type { ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { getBridge } from '@/lib/bridge'
+import { ArkExportDocSvg, ArkHandoffCurveSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
+import { SwitchPill } from '@/components/ui/Controls'
+import { Select } from '@/components/ui/Select'
 import { MarkdownText } from './MarkdownText'
-import { NativeDocumentDialog, type NativeDocumentTarget } from './NativeDocumentDialog'
+import { getMessageMedia, MediaPreview, UserAttachmentItem, WorkspaceImage } from './MediaPreview'
+import type { NativeDocumentTarget } from './NativeDocumentDialog'
+import { SessionInteractiveCard } from './SessionInteractiveCard'
+import { triggerShareConversation } from './ShareConversationDialog'
 import { t } from '@/lib/i18n'
 
 interface MessageBubbleProps {
@@ -25,28 +33,30 @@ function DeliveryState({ message, onRetry }: Pick<MessageBubbleProps, 'message' 
   switch (message.delivery) {
     case 'sending':
       return (
-        <span className="inline-flex items-center gap-1">
-          <Clock3 className="size-3" aria-hidden /> {t('Sending…')}
+        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
+          <Clock3 className="size-3 shrink-0" aria-hidden /> {t('Sending…')}
         </span>
       )
     case 'accepted':
       return (
-        <span className="inline-flex items-center gap-1">
-          <Loader2 className="size-3 animate-spin" aria-hidden /> {t('Delivered · replying')}
+        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
+          <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden /> {t('Delivered · replying')}
         </span>
       )
     case 'failed':
       return (
-        <span className="inline-flex items-center gap-1.5 text-status-error-ink">
-          <AlertCircle className="size-3" aria-hidden />
-          {message.error ?? t('Not sent')}
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 text-right text-status-error-ink">
+          <span className="inline-flex min-w-0 max-w-full items-start gap-1">
+            <AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">{message.error ?? t('Not sent')}</span>
+          </span>
           {onRetry && (
             <button
               type="button"
               onClick={() => onRetry(message.id)}
-              className="inline-flex items-center gap-1 rounded px-1 font-medium underline-offset-2 hover:underline"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1 font-medium underline-offset-2 hover:underline"
             >
-              <RotateCw className="size-3" aria-hidden /> {t('Retry')}
+              <RotateCw className="size-3 shrink-0" aria-hidden /> {t('Retry')}
             </button>
           )}
         </span>
@@ -54,23 +64,25 @@ function DeliveryState({ message, onRetry }: Pick<MessageBubbleProps, 'message' 
     case 'no-reply':
       // Delivered: resending would post the message a second time, so say so.
       return (
-        <span className="inline-flex items-center gap-1.5 text-status-attention-ink">
-          <AlertCircle className="size-3" aria-hidden />
-          {message.error ?? t('Delivered, but no reply')}
-          {onRetry && (
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 text-right text-status-attention-ink">
+          <span className="inline-flex min-w-0 max-w-full items-start gap-1">
+            <AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">{message.error ?? t('Delivered, but no reply')}</span>
+          </span>
+          {onRetry && message.error !== SEND_STILL_PENDING_TEXT && (
             <button
               type="button"
               onClick={() => onRetry(message.id)}
               title={t('Sends the same message again')}
-              className="inline-flex items-center gap-1 rounded px-1 font-medium underline-offset-2 hover:underline"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1 font-medium underline-offset-2 hover:underline"
             >
-              <RotateCw className="size-3" aria-hidden /> {t('Send again')}
+              <RotateCw className="size-3 shrink-0" aria-hidden /> {t('Send again')}
             </button>
           )}
         </span>
       )
     case 'sent':
-      return <Check className="size-3" aria-label={t('Sent')} />
+      return <Check className="size-3 shrink-0" aria-label={t('Sent')} />
     default:
       return null
   }
@@ -115,435 +127,20 @@ function ToolChips({ tools }: { tools: ChatToolCall[] }) {
   )
 }
 
-function isHttp(path: string): boolean {
-  return /^https?:\/\//i.test(path)
-}
-
-function looksLikeImage(part: ChatMediaPart): boolean {
-  if (part.kind === 'image') return true
-  const mime = (part.mimeType || '').toLowerCase()
-  if (mime.startsWith('image/')) return true
-  return /\.(png|jpe?g|gif|webp|svg)$/i.test(part.path || part.name || '')
-}
-
-function looksLikeAudio(part: ChatMediaPart): boolean {
-  const mime = (part.mimeType || '').toLowerCase()
-  if (mime.startsWith('audio/')) return true
-  return /\.(mp3|m4a|aac|wav|ogg|oga|flac)$/i.test(part.path || part.name || '')
-}
-
-function looksLikeVideo(part: ChatMediaPart): boolean {
-  const mime = (part.mimeType || '').toLowerCase()
-  if (mime.startsWith('video/')) return true
-  return /\.(mp4|m4v|webm|mov|mkv)$/i.test(part.path || part.name || '')
-}
-
-function isHarkMedia(accountId: string, path: string): boolean {
-  return (
-    useBotStore.getState().accounts[accountId]?.platformId === 'hark' ||
-    /^(harkatt|harkfile):\/\//i.test(path) ||
-    /hark\.com|hark\.ai/i.test(path)
-  )
-}
-
-async function downloadHarkMedia(accountId: string, part: ChatMediaPart) {
-  const bridge = getBridge()?.hark
-  if (!bridge?.rpc) throw new Error('Hark download unavailable')
-  const cleanRef = part.path.trim().replace(/^(harkatt|harkfile):\/\//i, '')
-  const result = await bridge.rpc({
-    accountId,
-    op: 'downloadArtifact',
-    url: /^https?:\/\//i.test(cleanRef) ? cleanRef : undefined,
-    fileId: !/^https?:\/\//i.test(cleanRef) ? cleanRef : undefined,
-    name: part.name
-  })
-  if (!result.ok) throw new Error(result.message || `Hark download failed (${result.status})`)
-  if (!result.data || typeof result.data !== 'object') throw new Error('Hark download returned no data')
-  return result.data as { dataBase64: string; mimeType: string; filename?: string }
-}
-
-function WorkspaceImage({
-  part,
-  accountId
-}: {
-  part: ChatMediaPart
-  accountId?: string
-}) {
-  const [src, setSrc] = useState<string | null>(
-    isHttp(part.path) || /^data:image\//i.test(part.path) ? part.path : null
-  )
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    if (src || failed || !accountId) return
-    let cancelled = false
-    void (async () => {
-      try {
-        if (part.path.startsWith('workspace/')) {
-          const muse = getBridge()?.muse
-          if (!muse?.previewWorkspaceFile) {
-            if (!cancelled) setFailed(true)
-            return
-          }
-          const preview = await muse.previewWorkspaceFile(accountId, part.path)
-          if (cancelled) return
-          if (!preview.mimeType.startsWith('image/') || !preview.dataBase64) {
-            setFailed(true)
-            return
-          }
-          setSrc(`data:${preview.mimeType};base64,${preview.dataBase64}`)
-          return
-        }
-        if (isHarkMedia(accountId, part.path)) {
-          const downloaded = await downloadHarkMedia(accountId, part)
-          if (cancelled) return
-          setSrc(`data:${downloaded.mimeType || part.mimeType || 'image/png'};base64,${downloaded.dataBase64}`)
-          return
-        }
-        // Grok Bot attachment path fallback (`ResolveGrokBotAttachmentReads` + fetch via main)
-        const grok = getBridge()?.grok
-        const storeState = useBotStore.getState()
-        const acc = storeState.accounts[accountId]
-        if (acc?.platformId === 'grok' && grok?.rpc) {
-          const ownerBot = storeState.bots.find((b) => b.accountIds.includes(accountId))
-          const dl = await grok.rpc({
-            accountId,
-            op: 'downloadAttachment',
-            agentId: ownerBot?.selectedAgentId,
-            path: part.path,
-            name: part.name
-          })
-          if (cancelled) return
-          if (dl.ok && dl.data && typeof dl.data === 'object') {
-            const d = dl.data as { dataBase64: string; mimeType: string }
-            if (d.dataBase64) {
-              setSrc(`data:${d.mimeType || part.mimeType || 'image/png'};base64,${d.dataBase64}`)
-              return
-            }
-          }
-        }
-        if (!cancelled) setFailed(true)
-      } catch {
-        if (!cancelled) setFailed(true)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [accountId, part.name, part.mimeType, part.path, src, failed])
-
-  if (src) {
-    return (
-      <a href={isHttp(part.path) ? part.path : undefined} target="_blank" rel="noreferrer" className="block">
-        <img src={src} alt={part.name || part.path} className="max-h-64 max-w-full object-contain" />
-      </a>
-    )
-  }
-  return (
-    <div className="flex items-center gap-2 px-2.5 py-2 text-[12px]">
-      <span className="grid size-7 place-items-center rounded-lg bg-accent-50 text-accent-600">
-        <ImageIcon className="size-4" aria-hidden />
-      </span>
-      <span className="min-w-0">
-        <span className="block max-w-56 truncate font-medium text-ink">{part.name || part.path}</span>
-        <span className="block truncate text-caption text-ink-muted" title={part.path}>
-          {failed ? t('Preview unavailable') : t('Loading preview…')}
-        </span>
-      </span>
-    </div>
-  )
-}
-
-function WorkspaceAV({
-  part,
-  accountId,
-  kind
-}: {
-  part: ChatMediaPart
-  accountId?: string
-  kind: 'audio' | 'video'
-}) {
-  const [src, setSrc] = useState<string | null>(
-    isHttp(part.path) || /^data:image\//i.test(part.path) ? part.path : null
-  )
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    if (src || failed || !accountId) return
-    let cancelled = false
-    let objectUrl: string | null = null
-    void (async () => {
-      try {
-        if (part.path.startsWith('workspace/')) {
-          const muse = getBridge()?.muse
-          if (!muse?.previewWorkspaceFile) {
-            if (!cancelled) setFailed(true)
-            return
-          }
-          const preview = await muse.previewWorkspaceFile(accountId, part.path)
-          if (cancelled) return
-          const mt = (preview.mimeType || part.mimeType || '').toLowerCase()
-          const ok =
-            kind === 'audio'
-              ? mt.startsWith('audio/') || looksLikeAudio(part)
-              : mt.startsWith('video/') || looksLikeVideo(part)
-          if (!preview.dataBase64 || !ok) {
-            setFailed(true)
-            return
-          }
-          const bin = atob(preview.dataBase64)
-          const bytes = new Uint8Array(bin.length)
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-          const blob = new Blob([bytes], { type: preview.mimeType || (kind === 'audio' ? 'audio/*' : 'video/*') })
-          objectUrl = URL.createObjectURL(blob)
-          setSrc(objectUrl)
-          return
-        }
-
-        const grok = getBridge()?.grok
-        const storeState = useBotStore.getState()
-        const acc = storeState.accounts[accountId]
-        if (acc?.platformId === 'grok' && grok?.rpc) {
-          const ownerBot =
-            storeState.bots.find(
-              (b) => b.platformId === 'grok' && b.accountIds.includes(accountId) && b.selectedAgentId
-            ) ?? storeState.bots.find((b) => b.accountIds.includes(accountId))
-          const dl = await grok.rpc({
-            accountId,
-            op: 'downloadAttachment',
-            agentId: ownerBot?.selectedAgentId,
-            path: part.path,
-            name: part.name
-          })
-          if (cancelled) return
-          if (dl.ok && dl.data && typeof dl.data === 'object') {
-            const d = dl.data as { dataBase64: string; mimeType: string }
-            if (d.dataBase64) {
-              const bin = atob(d.dataBase64)
-              const bytes = new Uint8Array(bin.length)
-              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-              const blob = new Blob([bytes], {
-                type: d.mimeType || part.mimeType || (kind === 'audio' ? 'audio/mpeg' : 'video/mp4')
-              })
-              objectUrl = URL.createObjectURL(blob)
-              setSrc(objectUrl)
-              return
-            }
-          }
-        }
-        if (!cancelled) setFailed(true)
-      } catch {
-        if (!cancelled) setFailed(true)
-      }
-    })()
-    return () => {
-      cancelled = true
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [accountId, part, src, failed, kind])
-
-  if (src) {
-    return (
-      <div className="px-2.5 py-2">
-        <p className="mb-1 max-w-56 truncate text-[12px] font-medium text-ink">{part.name || part.path}</p>
-        {kind === 'audio' ? (
-          <audio controls preload="metadata" src={src} className="w-full max-w-md" />
-        ) : (
-          <video controls preload="metadata" src={src} className="max-h-64 w-full max-w-md rounded-lg bg-black" />
-        )}
-      </div>
-    )
-  }
-  return (
-    <div className="flex items-center gap-2 px-2.5 py-2 text-[12px]">
-      <span className="grid size-7 place-items-center rounded-lg bg-accent-50 text-accent-600">
-        <FileText className="size-4" aria-hidden />
-      </span>
-      <span className="min-w-0">
-        <span className="block max-w-56 truncate font-medium text-ink">{part.name || part.path}</span>
-        <span className="block truncate text-caption text-ink-muted" title={part.path}>
-          {failed ? t('Preview unavailable') : t('Loading preview…')}
-        </span>
-      </span>
-    </div>
-  )
-}
-
-function MediaParts({
-  parts,
-  accountId,
-  onOpenDoc
-}: {
-  parts: ChatMediaPart[]
-  accountId?: string
-  onOpenDoc?: (target: NativeDocumentTarget) => void
-}) {
-  const [downloadingKey, setDownloadingKey] = useState<string | null>(null)
-  const [downloadError, setDownloadError] = useState<string | null>(null)
-  if (!parts.length) return null
-
-  const handleDirectDownload = async (part: ChatMediaPart) => {
-    if (!accountId) return
-    const key = part.path || part.name || ''
-    setDownloadingKey(key)
-    setDownloadError(null)
-    try {
-      const bridge = getBridge()
-      const rawPath = (part.path || '').trim()
-      const isHttpUrl = /^https?:\/\//i.test(rawPath)
-      const isHarkFile = isHarkMedia(accountId, rawPath)
-      const isDotFile =
-        !isHarkFile &&
-        (isHttpUrl || /^(CalpicoFile_|file_|libfile_|sediment:\/\/|dotfile:\/\/|dotatt:\/\/)/i.test(rawPath))
-
-      let dataBase64 = ''
-      let mimeType = part.mimeType || 'application/octet-stream'
-      let filename = part.name || (!isHttpUrl ? rawPath.split('/').pop() : undefined) || 'attachment'
-
-      if (isHarkFile && bridge?.hark?.rpc) {
-        const downloaded = await downloadHarkMedia(accountId, part)
-        dataBase64 = downloaded.dataBase64
-        mimeType = downloaded.mimeType || mimeType
-        filename = downloaded.filename || filename
-      } else if (isDotFile && bridge?.dot?.rpc) {
-        const res = await bridge.dot.rpc({
-          accountId,
-          op: 'downloadFile',
-          url: isHttpUrl ? rawPath : undefined,
-          fileId: !isHttpUrl ? rawPath.replace(/^(sediment|dotfile|dotatt):\/\//i, '') : undefined,
-          name: part.name
-        })
-        if (res.ok && res.data && typeof res.data === 'object') {
-          const d = res.data as { dataBase64: string; mimeType: string; filename?: string; name?: string }
-          dataBase64 = d.dataBase64
-          mimeType = d.mimeType || mimeType
-          filename = d.filename || d.name || filename
-        }
-      } else if (bridge?.muse?.previewWorkspaceFile && rawPath.startsWith('workspace/')) {
-        const res = await bridge.muse.previewWorkspaceFile(accountId, rawPath)
-        dataBase64 = res.dataBase64
-        mimeType = res.mimeType || mimeType
-      }
-
-      if (dataBase64) {
-        const bin = atob(dataBase64)
-        const bytes = new Uint8Array(bin.length)
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-        const blob = new Blob([bytes], { type: mimeType })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = filename
-        a.click()
-        setTimeout(() => URL.revokeObjectURL(url), 2000)
-      } else if (isHttpUrl) {
-        window.open(rawPath, '_blank', 'noopener,noreferrer')
-      } else {
-        throw new Error('Download unavailable')
-      }
-    } catch (error) {
-      setDownloadError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setDownloadingKey(null)
-    }
-  }
-
-  return (
-    <>
-      <ul className="mb-1.5 flex max-w-[78%] flex-col gap-1.5" aria-label={t('Media')}>
-      {parts.map((part) => {
-        const isHttpUrl = isHttp(part.path)
-        const subtitle = isHttpUrl
-          ? part.mimeType || '可预览 / 下载文件'
-          : part.path
-        const key = part.path || part.name || 'part'
-        return (
-          <li
-            key={key}
-            className="overflow-hidden rounded-xl border border-line bg-surface shadow-soft"
-          >
-            {looksLikeImage(part) ? (
-              <WorkspaceImage part={part} accountId={accountId} />
-            ) : looksLikeAudio(part) ? (
-              <WorkspaceAV part={part} accountId={accountId} kind="audio" />
-            ) : looksLikeVideo(part) ? (
-              <WorkspaceAV part={part} accountId={accountId} kind="video" />
-            ) : (
-              <div className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (accountId && onOpenDoc) {
-                      onOpenDoc({
-                        accountId,
-                        title: part.name || (!isHttpUrl ? part.path.split('/').pop() : undefined) || 'Document',
-                        path: part.path,
-                        mimeType: part.mimeType
-                      })
-                    }
-                  }}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left hover:opacity-85"
-                >
-                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
-                    <FileText className="size-4" aria-hidden />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block max-w-56 truncate font-medium text-ink">
-                      {part.name || part.path}
-                    </span>
-                    <span className="block truncate text-caption text-ink-muted" title={subtitle}>
-                      {subtitle}
-                    </span>
-                  </span>
-                </button>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (accountId && onOpenDoc) {
-                        onOpenDoc({
-                          accountId,
-                          title: part.name || (!isHttpUrl ? part.path.split('/').pop() : undefined) || 'Document',
-                          path: part.path,
-                          mimeType: part.mimeType
-                        })
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-active"
-                  >
-                    <Maximize2 className="size-3" /> 预览
-                  </button>
-                  <button
-                    type="button"
-                    disabled={downloadingKey === key}
-                    onClick={() => void handleDirectDownload(part)}
-                    className="inline-flex items-center gap-1 rounded-full bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-accent-700 disabled:opacity-50"
-                  >
-                    <Download className="size-3" /> {downloadingKey === key ? '下载中…' : '下载'}
-                  </button>
-                </div>
-              </div>
-            )}
-          </li>
-        )
-      })}
-      </ul>
-      {downloadError && <p className="mb-1.5 text-[12px] text-status-error-ink">{downloadError}</p>}
-    </>
-  )
-}
-
 function RichWidgets({
   widgets,
   botId,
   accountId,
+  messageId,
   onOpenDoc
 }: {
   widgets: ChatRichWidget[]
   botId: string
   accountId: string
+  messageId: string
   onOpenDoc: (target: NativeDocumentTarget) => void
 }) {
+  useDesktopLocale()
   const sendMessage = useBotStore((s) => s.sendMessage)
   if (!widgets.length) return null
   return (
@@ -672,6 +269,12 @@ function RichWidgets({
             </li>
           )
         }
+        if (w.kind === 'google_search') {
+          return <li key={w.widgetId}>
+            <iframe title="Google Search" sandbox="allow-popups" srcDoc={w.html}
+              referrerPolicy="no-referrer" className="h-24 w-full rounded-lg border border-line" />
+          </li>
+        }
         if (w.kind === 'html') {
           return (
             <li key={w.widgetId} className="overflow-hidden rounded-xl border border-line bg-surface shadow-soft">
@@ -692,8 +295,7 @@ function RichWidgets({
                   }
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-hover"
                 >
-                  <Maximize2 className="size-3" /> 原生打开
-                </button>
+                  <Maximize2 className="size-3" />{desktopCopy(" 原生打开", " Open in native viewer")}</button>
               </div>
               <iframe
                 title={t('HTML widget')}
@@ -726,8 +328,7 @@ function RichWidgets({
                   }
                   className="inline-flex shrink-0 items-center gap-1 rounded-full bg-hover px-2.5 py-1 text-[11px] font-medium text-accent-600 hover:bg-active"
                 >
-                  <Maximize2 className="size-3" /> 原生打开
-                </button>
+                  <Maximize2 className="size-3" />{desktopCopy(" 原生打开", " Open in native viewer")}</button>
               )}
             </li>
           )
@@ -739,7 +340,7 @@ function RichWidgets({
                 {t('Image options')}
                 {w.multiSelect ? ` · ${t('Multi-select')}` : ''}
               </p>
-              <ul className="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+              <ul className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
                 {w.images.slice(0, 12).map((img, i) => {
                   const picked =
                     (w.selectedPath && w.selectedPath === img.path) ||
@@ -754,16 +355,19 @@ function RichWidgets({
                       }
                       title={img.path}
                     >
-                      <div className="flex aspect-square items-center justify-center px-1 text-center text-[10px] text-ink-muted">
-                        {img.path.split('/').pop() || img.path}
-                      </div>
+                      <WorkspaceImage
+                        part={{
+                          kind: 'image',
+                          path: img.path,
+                          name: img.path.split('/').pop() || img.path,
+                          imageId: img.imageId
+                        }}
+                        accountId={accountId}
+                      />
                     </li>
                   )
                 })}
               </ul>
-              <p className="mt-1.5 text-[11px] text-ink-muted">
-                {t('Read-only — image_options persist shape not confirmed in muse.ai JS')}
-              </p>
             </li>
           )
         }
@@ -821,9 +425,16 @@ function RichWidgets({
                                   return
                                 }
                               }
-                            } catch {
-                              /* fall through to sendMessage */
+                              console.warn('[hark] link-sessions returned no start URL', res)
+                            } catch (err) {
+                              console.warn('[hark] link-sessions failed', err)
                             }
+                          }
+                          // A connect button never posts "Connect <provider>" into the chat; without a
+                          // start link, open Hark's connected-accounts page instead.
+                          if (harkProvider) {
+                            await getBridge()?.muse?.openHttps?.('https://app.hark.com/settings/connected-accounts')
+                            return
                           }
                           void sendMessage(botId, b.actionText || b.label)
                         }}
@@ -900,7 +511,7 @@ function RichWidgets({
           )
         }
         if (w.kind === 'markdown') {
-          const docTitle = w.title || w.path?.split('/').pop() || 'Markdown 文档'
+          const docTitle = w.title || w.path?.split('/').pop() || desktopCopy("Markdown 文档", "Markdown Document")
           const wordCount = (w.markdown || '').trim().length
           return (
             <li
@@ -926,8 +537,7 @@ function RichWidgets({
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[13.5px] font-semibold text-ink">{docTitle}</span>
-                    <span className="block truncate text-[11px] text-ink-muted">
-                      文章 / 文档卡片{wordCount > 0 ? ` · ${wordCount} 字` : ''}
+                    <span className="block truncate text-[11px] text-ink-muted">{desktopCopy("文章 / 文档卡片", "Articles / Document Cards")}{wordCount > 0 ? desktopCopy(" · {0} 字", " · {0} words", [(wordCount)]) : ''}
                       {w.path ? ` · ${w.path}` : ''}
                     </span>
                   </span>
@@ -945,8 +555,7 @@ function RichWidgets({
                   }
                   className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-600 px-3 py-1 text-[11.5px] font-medium text-white shadow-hairline hover:bg-accent-700"
                 >
-                  <Maximize2 className="size-3" /> 右侧画布阅读
-                </button>
+                  <Maximize2 className="size-3" />{desktopCopy(" 右侧画布阅读", " Read in side panel")}</button>
               </div>
               {w.markdown && (
                 <div className="relative max-h-60 overflow-hidden px-4 py-3 text-[13.5px] leading-relaxed text-ink">
@@ -963,7 +572,7 @@ function RichWidgets({
         if (w.kind === 'hotel_results') {
           return (
             <li key={w.widgetId} className="rounded-xl border border-line bg-surface p-2.5 shadow-soft">
-              <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">酒店推荐</p>
+              <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">{desktopCopy("酒店推荐", "Hotel recommendation.")}</p>
               <ul className="flex flex-col gap-1.5 text-[12px]">
                 {w.hotels.map((h, i) => (
                   <li key={`${h.name}-${i}`} className="flex items-center justify-between gap-2 rounded-lg bg-hover/40 px-2.5 py-1.5">
@@ -979,8 +588,7 @@ function RichWidgets({
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent-600 hover:underline"
-                      >
-                        查看 <ExternalLink className="size-3" />
+                      >{desktopCopy("查看 ", "View ")}<ExternalLink className="size-3" />
                       </a>
                     )}
                   </li>
@@ -992,7 +600,7 @@ function RichWidgets({
         if (w.kind === 'idea_cards') {
           return (
             <li key={w.widgetId} className="rounded-xl border border-line bg-surface p-2.5 shadow-soft">
-              <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">灵感卡片</p>
+              <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">{desktopCopy("灵感卡片", "An inspiration card.")}</p>
               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 {w.cards.map((c) => (
                   <button
@@ -1019,6 +627,17 @@ function RichWidgets({
             />
           )
         }
+        if (w.kind === 'session_card') {
+          return (
+            <SessionInteractiveCard
+              key={JSON.stringify([accountId, messageId, w.widgetId])}
+              widget={w}
+              accountId={accountId}
+              botId={botId}
+              messageId={messageId}
+            />
+          )
+        }
         return null
       })}
     </ul>
@@ -1034,6 +653,7 @@ function GrokFormCard({
   botId: string
   accountId: string
 }) {
+  useDesktopLocale()
   const botMeta = useBotStore((s) => s.bots.find((b) => b.id === botId))
   const [values, setValues] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {}
@@ -1052,7 +672,7 @@ function GrokFormCard({
     if (submitting || submitted) return
     const grok = getBridge()?.grok
     if (!grok?.rpc) {
-      setErrMsg('Grok IPC 不可用')
+      setErrMsg(desktopCopy("Grok IPC 不可用", "Grok connection is unavailable"))
       return
     }
     const agentId = botMeta?.selectedAgentId ?? ''
@@ -1060,7 +680,7 @@ function GrokFormCard({
 
     for (const f of widget.fields) {
       if (f.required && !values[f.id]?.trim()) {
-        setErrMsg(`请填写必填项：${f.label}`)
+        setErrMsg(desktopCopy("请填写必填项：{0}", "Complete the required field: {0}", [(f.label)]))
         return
       }
     }
@@ -1101,12 +721,12 @@ function GrokFormCard({
         })
       }
       if (!res.ok) {
-        setErrMsg(res.message || '提交失败')
+        setErrMsg(res.message || desktopCopy("提交失败", "Failed to submit"))
         return
       }
       setSubmitted(true)
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : '提交出错')
+      setErrMsg(err instanceof Error ? err.message : desktopCopy("提交出错", "Couldn’t submit the form"))
     } finally {
       setSubmitting(false)
     }
@@ -1122,7 +742,7 @@ function GrokFormCard({
         </span>
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-ink">
-            {widget.title || (widget.formKind === 'secret-request' ? '提供密钥凭据' : '填写表单信息')}
+            {widget.title || (widget.formKind === 'secret-request' ? desktopCopy("提供密钥凭据", "Provide credentials") : desktopCopy("填写表单信息", "Complete the form"))}
           </p>
           {widget.subtitle && (
             <p className="mt-0.5 text-[11.5px] text-ink-muted">{widget.subtitle}</p>
@@ -1130,8 +750,7 @@ function GrokFormCard({
         </div>
         {submitted && (
           <span className="inline-flex items-center gap-1 rounded-full bg-status-online/10 px-2 py-0.5 text-[11px] font-medium text-status-online">
-            <Check className="size-3" /> 已提交
-          </span>
+            <Check className="size-3" />{desktopCopy(" 已提交", " Submitted")}</span>
         )}
       </div>
 
@@ -1143,18 +762,13 @@ function GrokFormCard({
               {field.required && <span className="ml-0.5 text-status-error">*</span>}
             </span>
             {field.options && field.options.length > 0 ? (
-              <select
+              <Select
+                size="sm"
                 disabled={submitted || submitting}
-                value={values[field.id] ?? ''}
-                onChange={(e) => setValues((prev) => ({ ...prev, [field.id]: e.target.value }))}
-                className="rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-accent-600 disabled:opacity-60"
-              >
-                {field.options.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                value={values[field.id] ?? field.options[0]?.id ?? ''}
+                onValueChange={(next) => setValues((prev) => ({ ...prev, [field.id]: next }))}
+                options={field.options.map((opt) => ({ value: opt.id, label: opt.label }))}
+              />
             ) : field.type === 'textarea' ? (
               <textarea
                 rows={3}
@@ -1179,18 +793,13 @@ function GrokFormCard({
         ))}
 
         {hasSecretField && widget.formKind === 'user-form' && !submitted && (
-          <label className="flex items-center gap-1.5 text-[11.5px] text-ink-secondary">
-            <input
-              type="checkbox"
-              checked={saveToVault}
-              onChange={(e) => setSaveToVault(e.target.checked)}
-              className="rounded border-line"
-            />
-            保存到 Grok 安全凭据库（Secret Vault）
-          </label>
+          <div className="flex items-center justify-between gap-2 rounded-xl bg-sunken/45 px-2.5 py-1.5 text-[11.5px] text-ink-secondary">
+            <span>{desktopCopy("存入安全凭据库（Secret Vault）", "Save to the secure vault")}</span>
+            <SwitchPill checked={saveToVault} onCheckedChange={setSaveToVault} />
+          </div>
         )}
 
-        {errMsg && <p className="text-[11.5px] text-status-error">{errMsg}</p>}
+        {errMsg && <p className="text-[11.5px] text-status-error">{desktopNotice(errMsg)}</p>}
 
         {!submitted && (
           <div className="mt-0.5 flex justify-end">
@@ -1200,7 +809,7 @@ function GrokFormCard({
               className="inline-flex items-center gap-1.5 rounded-full bg-accent-600 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-hairline hover:bg-accent-700 disabled:opacity-50"
             >
               {submitting && <Loader2 className="size-3.5 animate-spin" />}
-              {submitting ? '提交中…' : '提交'}
+              {submitting ? desktopCopy("提交中…", "Submitting…") : desktopCopy("提交", "Submit")}
             </button>
           </div>
         )}
@@ -1210,6 +819,7 @@ function GrokFormCard({
 }
 
 function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOptionWidget }) {
+  useDesktopLocale()
   const selectChatOption = useBotStore((s) => s.selectChatOption)
   const [customOpen, setCustomOpen] = useState(false)
   const [customText, setCustomText] = useState('')
@@ -1251,9 +861,7 @@ function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOp
             type="button"
             onClick={() => setCustomOpen((v) => !v)}
             className="rounded-full border border-dashed border-line-strong bg-surface px-3 py-1.5 text-[13px] text-ink-secondary hover:bg-hover"
-          >
-            自定义…
-          </button>
+          >{desktopCopy("自定义…", "Custom…")}</button>
         )}
       </div>
       {customOpen && !selected && (
@@ -1269,16 +877,14 @@ function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOp
           <input
             value={customText}
             onChange={(e) => setCustomText(e.target.value)}
-            placeholder={widget.customInputPlaceholder || '输入名字'}
+            placeholder={widget.customInputPlaceholder || desktopCopy("输入名字", "Enter Name")}
             className="min-w-0 flex-1 rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] outline-none focus:border-accent"
             autoFocus
           />
           <button
             type="submit"
             className="rounded-full bg-accent-600 px-3 py-1.5 text-[13px] text-white"
-          >
-            发送
-          </button>
+          >{desktopCopy("发送", "Send")}</button>
         </form>
       )}
     </div>
@@ -1292,26 +898,78 @@ export const MessageBubble = memo(function MessageBubble({
   accountLabel,
   onRetry
 }: MessageBubbleProps) {
+  useDesktopLocale()
   const mine = message.role === 'user'
   const optionWidgets = (!mine && message.widgets?.filter((w) => w.kind === 'option')) || []
   const tools = (!mine && message.tools) || []
-  const media = (!mine && message.media) || []
+  const media = useMemo(() => getMessageMedia(message), [message])
   const rich = (!mine && message.richWidgets) || []
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
+  const openWebSessionAt = useBotStore((s) => s.openWebSessionAt)
   const botMeta = useBotStore((s) => s.bots.find((b) => b.id === message.botId))
-  const [docTarget, setDocTarget] = useState<NativeDocumentTarget | null>(null)
   const [articleExpanded, setArticleExpanded] = useState(false)
   const [copiedMsg, setCopiedMsg] = useState(false)
   const [reactedEmoji, setReactedEmoji] = useState<string | null>(null)
 
-  const openDocument = (target: NativeDocumentTarget) => {
+  const supportsInAppWeb =
+    botMeta?.platformId === 'meta-muse' ||
+    botMeta?.platformId === 'hark' ||
+    botMeta?.platformId === 'dot' ||
+    botMeta?.platformId === 'antigravity'
+
+  /**
+   * Keep cloud browser, cloud computer, and credential vault links inside BotArk's
+   * isolated account partition (#34) instead of bouncing out to external Chrome.
+   */
+  const handleMarkdownLinkClick = useCallback((href: string, label: string): boolean => {
+    if (!supportsInAppWeb) return false
+    const isPlatformDomain = /^https?:\/\/([^/]+\.)?(muse\.ai|hark\.com|chatgpt\.com|antigravity\.google\.com)(\/|$)/i.test(href)
+    const isRelativeAction = !/^https?:\/\//i.test(href)
+    const isSessionActionLabel =
+      /登录|安全存储|安全卡片|密码|浏览器|云电脑|验证码|授权|sign\s*in|log\s*in|vault|browser/i.test(label) ||
+      /安全卡片|密码只进安全存储|打开浏览器|云浏览器|云电脑/i.test(message.text || '')
+
+    if (isPlatformDomain || isRelativeAction) {
+      openWebSessionAt(/^https?:\/\//i.test(href) ? href : null)
+      return true
+    }
+    if (isSessionActionLabel && /^https?:\/\//i.test(href)) {
+      if (getBridge()?.webViews?.openInPartition) {
+        void getBridge()!.webViews!.openInPartition({
+          accountId: message.accountId,
+          url: href,
+          title: label
+        })
+      } else {
+        openWebSessionAt(href)
+      }
+      return true
+    }
+    return false
+  }, [supportsInAppWeb, message.text, message.accountId, openWebSessionAt])
+
+  const needsInlineSessionShortcut =
+    !mine &&
+    supportsInAppWeb &&
+    !rich.some((w) => w.kind === 'session_card') &&
+    /安全卡片|密码只进安全存储|安全存储|浏览器正在|打开浏览器|云端?浏览器|云电脑|需要你输入验证码/i.test(message.text || '')
+
+  const openDocument = useCallback((target: NativeDocumentTarget) => {
     setActiveDocument({
       ...target,
       platformId: target.platformId ?? botMeta?.platformId,
       agentId: target.agentId ?? botMeta?.selectedAgentId
     })
-  }
+  }, [setActiveDocument, botMeta?.platformId, botMeta?.selectedAgentId])
+
+  const handleFileLinkClick = useCallback((path: string, label: string) => {
+    openDocument({
+      accountId: message.accountId,
+      title: label || path.split('/').pop() || 'Document',
+      path
+    })
+  }, [openDocument, message.accountId])
 
   const reactGrokMessage = (emoji: string) => {
     if (botMeta?.platformId !== 'grok' || !botMeta.selectedAgentId) return
@@ -1336,7 +994,7 @@ export const MessageBubble = memo(function MessageBubble({
     message.text.length > 360 &&
     (/(^|\n)#{1,4}\s+|\n\|.+\|\n|```/.test(message.text) || message.text.length > 800)
   const reportTitleMatch = !mine ? /^(?:---[\s\S]*?---\s*)?#+\s+(.+)$/m.exec(message.text) : null
-  const reportTitle = reportTitleMatch?.[1]?.replace(/[*`]/g, '').trim() || '文章 / 报告文档'
+  const reportTitle = reportTitleMatch?.[1]?.replace(/[*`]/g, '').trim() || desktopCopy("文章 / 报告文档", "Articles / Report Documents")
 
   const copyMessageText = () => {
     if (!message.text) return
@@ -1352,7 +1010,7 @@ export const MessageBubble = memo(function MessageBubble({
   const quoteReplyMessage = () => {
     const entryId = message.id.replace(/^grok_(u_)?/, '')
     const rawSnippet = (message.text || '').replace(/\s+/g, ' ').trim()
-    const quote = rawSnippet.length > 140 ? `${rawSnippet.slice(0, 140)}…` : rawSnippet || '引用消息'
+    const quote = rawSnippet.length > 140 ? `${rawSnippet.slice(0, 140)}…` : rawSnippet || desktopCopy("引用消息", "Quote Message")
     setReplyTarget(message.botId, {
       messageId: message.id,
       entryId,
@@ -1380,22 +1038,11 @@ export const MessageBubble = memo(function MessageBubble({
       {/* 1. Tool execution trace / thinking status above the assistant reply */}
       {!mine && tools.length > 0 && <ToolChips tools={tools} />}
 
-      {/* 2. User uploaded attachment chips */}
+      {/* 2. User uploaded attachment chips / image & video previews */}
       {message.attachments && message.attachments.length > 0 && (
         <ul className={cn('mb-1.5 flex max-w-[78%] flex-wrap gap-1.5', mine && 'justify-end')}>
           {message.attachments.map((file) => (
-            <li
-              key={file.id}
-              className="flex items-center gap-2 rounded-xl border border-line bg-surface py-1.5 pr-3 pl-2 shadow-soft"
-            >
-              <span className="grid size-7 place-items-center rounded-lg bg-accent-50 text-accent-600">
-                <FileText className="size-4" aria-hidden />
-              </span>
-              <span className="min-w-0">
-                <span className="block max-w-48 truncate text-ui font-medium">{file.name}</span>
-                <span className="block text-caption text-ink-muted">{formatBytes(file.size)}</span>
-              </span>
-            </li>
+            <UserAttachmentItem key={file.id} file={file} />
           ))}
         </ul>
       )}
@@ -1423,9 +1070,7 @@ export const MessageBubble = memo(function MessageBubble({
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[13.5px] font-semibold text-ink">{reportTitle}</span>
-                  <span className="block truncate text-[11px] text-ink-muted">
-                    Markdown 文章卡片 · {message.text.length} 字 · 支持右侧画布沉浸阅读
-                  </span>
+                  <span className="block truncate text-[11px] text-ink-muted">{desktopCopy("Markdown 文章卡片 · ", "Markdown article · ")}{message.text.length}{desktopCopy(" 字 · 支持右侧画布沉浸阅读", " characters · Read in the side panel")}</span>
                 </span>
               </button>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -1435,7 +1080,7 @@ export const MessageBubble = memo(function MessageBubble({
                     onClick={() => setArticleExpanded((v) => !v)}
                     className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
                   >
-                    {articleExpanded ? '收起预览' : '展开全文'}
+                    {articleExpanded ? desktopCopy("收起预览", "Collapse Preview") : desktopCopy("展开全文", "Expand full text")}
                   </button>
                 )}
                 <button
@@ -1450,8 +1095,7 @@ export const MessageBubble = memo(function MessageBubble({
                   }
                   className="inline-flex items-center gap-1 rounded-full bg-accent-600 px-3 py-1 text-[11.5px] font-medium text-white shadow-hairline hover:bg-accent-700"
                 >
-                  <Maximize2 className="size-3" /> 右侧画布阅读
-                </button>
+                  <Maximize2 className="size-3" />{desktopCopy(" 右侧画布阅读", " Read in side panel")}</button>
               </div>
             </div>
 
@@ -1464,13 +1108,9 @@ export const MessageBubble = memo(function MessageBubble({
             >
               <MarkdownText
                 text={message.text}
-                onFileLinkClick={(path, label) =>
-                  openDocument({
-                    accountId: message.accountId,
-                    title: label || path.split('/').pop() || 'Document',
-                    path
-                  })
-                }
+                suppressWorkspaceImages={media.length > 0}
+                onLinkClick={handleMarkdownLinkClick}
+                onFileLinkClick={handleFileLinkClick}
               />
               {!articleExpanded && message.text.length > 720 && (
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-surface via-surface/85 to-transparent" />
@@ -1483,9 +1123,7 @@ export const MessageBubble = memo(function MessageBubble({
                   type="button"
                   onClick={() => setArticleExpanded(true)}
                   className="font-medium text-ink-secondary hover:text-ink"
-                >
-                  点击展开完整长文（共 {message.text.length} 字）
-                </button>
+                >{desktopCopy("点击展开完整长文（共 ", "Expand full text (")}{message.text.length}{desktopCopy(" 字）", " characters)")}</button>
                 <button
                   type="button"
                   onClick={() =>
@@ -1497,9 +1135,7 @@ export const MessageBubble = memo(function MessageBubble({
                     })
                   }
                   className="font-medium text-accent-600 hover:underline"
-                >
-                  在右侧分栏打开 →
-                </button>
+                >{desktopCopy("在右侧分栏打开 →", "Open in side panel →")}</button>
               </div>
             )}
           </div>
@@ -1517,22 +1153,39 @@ export const MessageBubble = memo(function MessageBubble({
             ) : (
               <MarkdownText
                 text={message.text}
-                onFileLinkClick={(path, label) =>
-                  openDocument({
-                    accountId: message.accountId,
-                    title: label || path.split('/').pop() || 'Document',
-                    path
-                  })
-                }
+                suppressWorkspaceImages={media.length > 0}
+                onLinkClick={handleMarkdownLinkClick}
+                onFileLinkClick={handleFileLinkClick}
               />
             )}
           </div>
         ))}
 
+      {/* 3b. Inline shortcut pill when assistant mentions in-page Secure Vault / Cloud Browser (#34) */}
+      {needsInlineSessionShortcut && (
+        <button
+          type="button"
+          onClick={() => openWebSessionAt(null)}
+          className="press mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 py-1 text-[12px] font-medium text-ink shadow-soft hover:bg-hover"
+        >
+          {/安全卡片|安全存储|密码/.test(message.text || '') ? (
+            <>
+              <ArkShieldVaultSvg className="size-3.5 text-accent-600" />
+              <span>{desktopCopy("在应用内打开安全卡片 / 原生页", "Open the secure form or native page in BotArk")}</span>
+            </>
+          ) : (
+            <>
+              <Globe className="size-3.5 text-accent-600" />
+              <span>{desktopCopy("在应用内查看实时云浏览器", "View the cloud browser in BotArk")}</span>
+            </>
+          )}
+        </button>
+      )}
+
       {/* 4. Media / File / Artifact cards below message text */}
       {!mine && media.length > 0 && (
         <div className={cn('w-full', message.text && 'mt-2')}>
-          <MediaParts parts={media} accountId={message.accountId} onOpenDoc={openDocument} />
+          <MediaPreview parts={media} accountId={message.accountId} onOpenDoc={openDocument} />
         </div>
       )}
 
@@ -1543,12 +1196,11 @@ export const MessageBubble = memo(function MessageBubble({
             widgets={rich}
             botId={message.botId}
             accountId={message.accountId}
+            messageId={message.id}
             onOpenDoc={openDocument}
           />
         </div>
       )}
-
-      <NativeDocumentDialog target={docTarget} onClose={() => setDocTarget(null)} />
 
       {/* 6. Interactive option chips */}
       {optionWidgets.map((w) => (
@@ -1558,54 +1210,62 @@ export const MessageBubble = memo(function MessageBubble({
       {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || !mine) && (
         <div
           className={cn(
-            'mt-1 flex h-5 items-center gap-2 px-1.5 text-[11px] text-ink-muted transition-opacity duration-150',
+            'mt-1 flex min-h-5 max-w-full flex-wrap items-center gap-x-2 gap-y-1 px-1.5 text-[11px] leading-4 text-ink-muted transition-opacity duration-150',
+            mine && 'max-w-[85%] justify-end',
             message.delivery === 'failed' || message.delivery === 'sending' || message.delivery === 'accepted' || message.delivery === 'no-reply'
               ? 'opacity-100'
               : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
           )}
         >
-          {accountLabel && <span className="text-ink-secondary">{accountLabel}</span>}
-          {accountLabel && <span aria-hidden>·</span>}
-          <time dateTime={new Date(message.createdAt).toISOString()} className="tabular-nums">
+          {accountLabel && <span className="shrink-0 whitespace-nowrap text-ink-secondary">{accountLabel}</span>}
+          {accountLabel && <span className="shrink-0" aria-hidden>·</span>}
+          <time dateTime={new Date(message.createdAt).toISOString()} className="shrink-0 whitespace-nowrap tabular-nums">
             {formatClock(message.createdAt)}
           </time>
           {mine ? (
-            <div className="flex items-center gap-1.5">
-              {botMeta?.platformId === 'grok' && message.text && (
+            <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-1">
+              {message.text && (
                 <button
                   type="button"
                   onClick={quoteReplyMessage}
-                  title="引用回复"
-                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+                  title={desktopCopy("引用回复", "Reply with quote")}
+                  className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <CornerDownRight className="size-3" />
-                  <span>引用</span>
+                  <ArkHandoffCurveSvg className="size-3 shrink-0" />
+                  <span>{desktopCopy("引用", "Quote")}</span>
                 </button>
               )}
               <DeliveryState message={message} onRetry={onRetry} />
             </div>
           ) : (
             message.text && (
-              <div className="flex items-center gap-1">
-                {botMeta?.platformId === 'grok' && (
-                  <button
-                    type="button"
-                    onClick={quoteReplyMessage}
-                    title="引用此消息回复"
-                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                  >
-                    <CornerDownRight className="size-3" />
-                    <span>引用</span>
-                  </button>
-                )}
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={quoteReplyMessage}
+                  title={desktopCopy("引用此消息回复", "Quote this message in a reply")}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+                >
+                  <ArkHandoffCurveSvg className="size-3 shrink-0" />
+                  <span>{desktopCopy("引用", "Quote")}</span>
+                </button>
                 <button
                   type="button"
                   onClick={copyMessageText}
                   title={t('Copy')}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  {copiedMsg ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
-                  <span>{copiedMsg ? '已复制' : t('Copy')}</span>
+                  {copiedMsg ? <Check className="size-3 shrink-0 text-status-online" /> : <Copy className="size-3 shrink-0" />}
+                  <span>{copiedMsg ? desktopCopy("已复制", "Copied") : t('Copy')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerShareConversation({ botId: message.botId, messageId: message.id })}
+                  title={desktopCopy("生成共享页面", "Create a shareable page")}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+                >
+                  <ArkExportDocSvg className="size-3 shrink-0" />
+                  <span>{desktopCopy("分享", "Share")}</span>
                 </button>
                 <button
                   type="button"
@@ -1617,11 +1277,11 @@ export const MessageBubble = memo(function MessageBubble({
                       mimeType: 'text/markdown'
                     })
                   }
-                  title="在右侧画布展开阅读"
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+                  title={desktopCopy("在右侧画布展开阅读", "Read in the side panel")}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <Maximize2 className="size-3" />
-                  <span>右侧阅读</span>
+                  <Maximize2 className="size-3 shrink-0" />
+                  <span>{desktopCopy("右侧阅读", "Read in side panel")}</span>
                 </button>
                 {botMeta?.platformId === 'grok' && botMeta.selectedAgentId && (
                   <div className="ml-0.5 inline-flex items-center gap-0.5">
@@ -1630,7 +1290,7 @@ export const MessageBubble = memo(function MessageBubble({
                         key={emo}
                         type="button"
                         onClick={() => reactGrokMessage(emo)}
-                        title={`回应 ${emo}`}
+                        title={desktopCopy("回应 {0}", "Respond to {0}", [(emo)])}
                         className={cn(
                           'rounded px-1 py-0.5 text-[11px] hover:bg-hover',
                           reactedEmoji === emo && 'bg-accent-50 ring-1 ring-accent-500/40'

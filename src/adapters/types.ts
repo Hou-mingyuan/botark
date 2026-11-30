@@ -11,7 +11,16 @@
  */
 
 /** Platforms BotArk knows about. Add an id here and to `platforms.ts`. */
-export type PlatformId = 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity'
+export type PlatformId =
+  | 'meta-muse'
+  | 'grok'
+  | 'hark'
+  | 'dot'
+  | 'hermes'
+  | 'antigravity'
+  | 'cue'
+  | 'ds-bot'
+  | 'gemini'
 
 /** Connection state of a single platform account. */
 export type ConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
@@ -49,12 +58,17 @@ export interface AttachmentMeta {
 }
 
 export interface OutgoingMessage {
+  /** Locally assigned user message ID for adapters with local transcripts. */
+  userMessageId?: string
+  agentId?: string
   /** BotHub conversation id (one conversation per bot). */
   conversationId: string
   /** Account the message is sent from. */
   accountId: string
   /** Optional platform thread / session id (e.g. Muse session_id). */
   sessionId?: string
+  /** A new Hermes conversation needs its own key on gateways without native sessions. */
+  hermesSessionKey?: string
   /** Optional message id being replied to (e.g. Grok reply_to_id). */
   replyToId?: string
   /** Optional quoted snippet when replying. */
@@ -67,6 +81,8 @@ export interface OutgoingMessage {
    * would post the message twice.
    */
   onAccepted?: () => void
+  /** Optional abort signal (e.g. Collaboration Room Stop) to cancel waiting for the turn. */
+  signal?: AbortSignal
 }
 
 export interface SendReceipt {
@@ -80,6 +96,8 @@ export interface SendReceipt {
 }
 
 export interface IncomingMessage {
+  sessionId?: string
+  agentId?: string
   id: string
   conversationId: string
   accountId: string
@@ -95,28 +113,12 @@ export interface IncomingMessage {
 
 
 /** Sentinel confirmation card (egress.approvals). */
-export type ApprovalDecision =
-  | 'allow_once'
-  | 'allow_session'
-  | 'allow_always'
-  | 'deny'
-  | 'deny_always'
-
-export interface MuseApproval {
-  id: string
-  status: 'pending' | 'approved' | 'denied' | 'timed_out' | string
-  title: string
-  detail?: string
-  approvalType?: string
-  /** Destination host for network (egress) cards, e.g. agent.qq.com. */
-  host?: string
-  /** Server-offered buttons (decision_options). Empty = allow_once/allow_always/deny. */
-  decisionOptions?: ApprovalDecision[]
-  /** Server reason / explanation text for the expandable detail. */
-  reason?: string
-  /** Raw payload for debugging / richer UI. */
-  raw?: unknown
-}
+export type {
+  ApprovalDecision,
+  MuseApproval,
+  MuseApprovalOption
+} from '@shared/museApprovals'
+import type { ApprovalDecision, MuseApproval } from '@shared/museApprovals'
 
 export interface MuseConnector {
   id: string
@@ -143,6 +145,7 @@ export interface MuseMediaPart {
 }
 
 export type MuseRichWidget =
+  | import('@shared/gemini').GeminiSearchWidget
   | {
       kind: 'shopping_results' | 'shopping_results_v2'
       widgetId: string
@@ -238,6 +241,18 @@ export type MuseRichWidget =
       }>
       submitted?: boolean
     }
+  | {
+      kind: 'session_card'
+      widgetId: string
+      cardType: 'browser' | 'computer' | 'vault'
+      title: string
+      subtitle?: string
+      status?: string
+      url?: string
+      taskId?: string
+      previewSha256?: string
+      actionLabel?: string
+    }
 
 export interface MuseOptionWidget {
   kind: 'option'
@@ -265,10 +280,10 @@ export interface AgentActivity {
 
 export type AdapterEvent =
   | { type: 'message'; message: IncomingMessage & { widgets?: MuseOptionWidget[]; richWidgets?: MuseRichWidget[]; tools?: MuseToolCall[]; media?: MuseMediaPart[] } }
-  | { type: 'message_delta'; messageId: string; conversationId: string; accountId: string; text: string; widgets?: MuseOptionWidget[]; richWidgets?: MuseRichWidget[]; tools?: MuseToolCall[]; media?: MuseMediaPart[] }
-  | { type: 'typing'; conversationId: string; accountId: string; isTyping: boolean }
+  | { type: 'message_delta'; sessionId?: string; messageId: string; conversationId: string; accountId: string; text: string; widgets?: MuseOptionWidget[]; richWidgets?: MuseRichWidget[]; tools?: MuseToolCall[]; media?: MuseMediaPart[] }
+  | { type: 'typing'; sessionId?: string; conversationId: string; accountId: string; isTyping: boolean }
   | { type: 'status'; accountId: string; status: ConnectionStatus; detail?: string }
-  | { type: 'activity'; accountId: string; activity: AgentActivity }
+  | { type: 'activity'; sessionId?: string; accountId: string; activity: AgentActivity }
   | { type: 'approvals'; accountId: string; pending: MuseApproval[] }
   | {
       type: 'login'
@@ -308,7 +323,12 @@ export interface PlatformAdapter {
   /** Muse / Sentinel: refresh and return pending confirmation cards. */
   listApprovals?(accountId: string): Promise<MuseApproval[]>
   /** Muse / Sentinel: Allow / Deny a confirmation card. */
-  decideApproval?(accountId: string, approvalId: string, decision: ApprovalDecision): Promise<void>
+  decideApproval?(
+    accountId: string,
+    approvalId: string,
+    decision: ApprovalDecision | string,
+    opts?: { scope?: string; opensUrl?: string }
+  ): Promise<void>
   /** Muse: list connectors (GitHub, Browser, …). */
   listConnectors?(accountId: string): Promise<MuseConnector[]>
   /** Ensure the embedded muse.ai session for this account is open (login / RPC). */

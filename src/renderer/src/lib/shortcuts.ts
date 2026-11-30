@@ -1,8 +1,26 @@
 import { useEffect } from 'react'
 import { useBotStore } from '@/store/botStore'
+import { usePromptStore } from '@/store/promptStore'
+import { hasOpenOverlay } from './overlay'
 import { runtimePlatform } from './bridge'
 
-const isMac = runtimePlatform === 'darwin' || (runtimePlatform === 'web' && /Mac/.test(navigator.platform))
+const isMac = runtimePlatform === 'darwin' || (runtimePlatform === 'web' && /Mac/.test(globalThis.navigator?.platform ?? ''))
+
+export const FIND_TRANSCRIPT_EVENT = 'botark:find-transcript'
+
+export function openTranscriptSearch(): boolean {
+  if (hasOpenOverlay()) return false
+  return !window.dispatchEvent(new Event(FIND_TRANSCRIPT_EVENT, { cancelable: true }))
+}
+
+/** Native menu accelerators bypass DOM key handlers. Don't navigate under a modal or discard its draft. */
+export function openSettingsFromMenu(): void {
+  const state = useBotStore.getState()
+  if (state.addBotOpen || state.paletteOpen || usePromptStore.getState().libraryOpen) return
+  if (state.onboardingOpen) state.setOnboardingOpen(false)
+  else if (hasOpenOverlay()) return
+  state.setSettingsOpen(true)
+}
 
 /** "⌘K" on macOS, "Ctrl+K" elsewhere. */
 export function shortcutLabel(key: string, { alt = false }: { alt?: boolean } = {}): string {
@@ -16,14 +34,15 @@ function isEditable(target: EventTarget | null): boolean {
 
 /**
  * App-wide keys:
- * ⌘K search · ⌘N new bot · ⌘I details · ⌘1–9 jump to a bot · ⌥↑/⌥↓ previous/next bot.
- * Dialogs own the keyboard while open (only ⌘K still toggles the palette).
+ * ⌘F find in conversation · ⌘K search · ⌘N new bot · ⌘I details · ⌘1–9 jump to a bot · ⌥↑/⌥↓ previous/next bot.
+ * Dialogs own the keyboard while open. The palette can also close with ⌘K.
  */
 export function useGlobalShortcuts(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return
+      if (event.defaultPrevented || event.isComposing || document.querySelector('[data-onboarding-dialog]')) return
       const store = useBotStore.getState()
+      if (store.onboardingOpen) return
       const mod = isMac ? event.metaKey : event.ctrlKey
       const plainMod = mod && !event.shiftKey && !event.altKey
       const key = event.key.toLowerCase()
@@ -36,7 +55,9 @@ export function useGlobalShortcuts(): void {
       }
       if (document.querySelector('[role="dialog"][data-state="open"]')) return
 
-      if (plainMod && key === 'n') {
+      if (plainMod && key === 'f') {
+        if (openTranscriptSearch()) event.preventDefault()
+      } else if (plainMod && key === 'n') {
         event.preventDefault()
         store.setAddBotOpen(true)
       } else if (plainMod && key === 'i') {

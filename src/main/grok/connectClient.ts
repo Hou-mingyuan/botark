@@ -12,6 +12,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokServiceId } from '@shared/ipc'
 
 export const GROK_API_BASE = 'https://api2.cursor.sh'
@@ -27,6 +28,9 @@ export const GROK_SERVICES: Record<GrokServiceId, string> = {
 
 /** Match Grok Bot.app 1.1.0 sand client identity (`main-core.cjs`). */
 export const GROK_SAND_CLIENT_VERSION = '1.1.0'
+
+/** Upper bound for a single Connect envelope payload on `WatchGrokBotTranscripts`. */
+export const MAX_WATCH_FRAME_BYTES = 4 * 1024 * 1024
 
 /** Protobuf enum values from `0.79.3` `proto.cjs`. */
 export const GROK_USER_MESSAGE_INITIATOR = {
@@ -211,6 +215,9 @@ export class GrokConnectClient {
   private readonly opts: GrokConnectClientOptions
   private readonly fetchImpl: typeof fetch
 
+  get accessToken(): string { return this.opts.auth.accessToken }
+  get machineId(): string | undefined { return this.opts.auth.machineId }
+
   constructor(opts: GrokConnectClientOptions) {
     this.opts = opts
     this.baseUrl = (opts.baseUrl ?? GROK_API_BASE).replace(/\/$/, '')
@@ -220,7 +227,8 @@ export class GrokConnectClient {
   async unary<TReq extends object, TRes = unknown>(
     method: string,
     body: TReq,
-    service: GrokServiceId = 'grokbot'
+    service: GrokServiceId = 'grokbot',
+    signal?: AbortSignal
   ): Promise<TRes> {
     const svcName = GROK_SERVICES[service] ?? GROK_SERVICE
     const url = `${this.baseUrl}/${svcName}/${method}`
@@ -231,14 +239,16 @@ export class GrokConnectClient {
         const delayMs = Math.round(
           350 * Math.pow(1.8, attempt - 1) * (0.85 + Math.random() * 0.3)
         )
-        await new Promise((r) => setTimeout(r, delayMs))
+        await delay(delayMs, undefined, { signal })
       }
+      signal?.throwIfAborted()
       try {
+        const deadline = AbortSignal.timeout(25_000)
         const res = await this.fetchImpl(url, {
           method: 'POST',
           headers: buildGrokConnectHeaders(this.opts),
           body: JSON.stringify(body ?? {}),
-          signal: AbortSignal.timeout(25_000)
+          signal: signal ? AbortSignal.any([signal, deadline]) : deadline
         })
         const text = await res.text()
         if (!res.ok) {
@@ -270,7 +280,7 @@ export class GrokConnectClient {
         }
       } catch (err) {
         lastErr = err
-        if (err instanceof GrokConnectError) throw err
+        if (signal?.aborted || err instanceof GrokConnectError) throw err
         if (attempt + 1 >= maxAttempts) throw err
       }
     }
@@ -297,7 +307,7 @@ export class GrokConnectClient {
    * - `source`: 1 (`GROK_BOT_MESSAGE_SOURCE_DESKTOP`)
    * - `send_source`: 1 (`GROK_BOT_SEND_SOURCE_CHAT`)
    * - `renders_mcp_elicitation_forms`: true
-   * - `rendered_card_kinds`: [1, 2, 3, 4, 5] (APPROVAL, CHOICE, FORM, PAGE, PAYMENT)
+   * BotArk does not render the shopping/travel cards advertised by Sand.
    */
   sendUserMessage(req: {
     agentId: string
@@ -310,7 +320,7 @@ export class GrokConnectClient {
     replyQuote?: string
     attachmentPaths?: string[]
     attachmentNames?: string[]
-  }) {
+  }, signal?: AbortSignal) {
     return this.unary<Record<string, unknown>, Record<string, unknown>>('SendGrokBotUserMessage', {
       agent_id: req.agentId,
       message_id: req.messageId,
@@ -326,17 +336,16 @@ export class GrokConnectClient {
       initiator: GROK_USER_MESSAGE_INITIATOR.USER,
       source: GROK_MESSAGE_SOURCE.DESKTOP,
       send_source: GROK_SEND_SOURCE.CHAT,
-      renders_mcp_elicitation_forms: true,
-      rendered_card_kinds: [1, 2, 3, 4, 5]
-    })
+      renders_mcp_elicitation_forms: true
+    }, 'grokbot', signal)
   }
 
-  getSendStatus(req: { agentId: string; messageId: string; sessionId?: string }) {
+  getSendStatus(req: { agentId: string; messageId: string; sessionId?: string }, signal?: AbortSignal) {
     return this.unary('GetGrokBotSendStatus', {
       agent_id: req.agentId,
       message_id: req.messageId,
       session_id: req.sessionId ?? ''
-    })
+    }, 'grokbot', signal)
   }
 
   listTranscriptEntries(req: {
@@ -344,13 +353,13 @@ export class GrokConnectClient {
     sessionId?: string
     limit?: number
     beforeSeq?: string
-  }) {
+  }, signal?: AbortSignal) {
     return this.unary('ListGrokBotTranscriptEntries', {
       agent_id: req.agentId,
       session_id: req.sessionId ?? '',
       limit: req.limit ?? 50,
       ...(req.beforeSeq ? { before_seq: req.beforeSeq } : {})
-    })
+    }, 'grokbot', signal)
   }
 
   // ---------------- Attachments & Store Files ----------------
@@ -361,7 +370,7 @@ export class GrokConnectClient {
     fileName: string
     mimeType?: string
     bytes: Buffer
-  }): Promise<UploadedAttachmentRef> {
+  }, signal?: AbortSignal): Promise<UploadedAttachmentRef> {
     const sha256Hex = createHash('sha256').update(req.bytes).digest('hex')
     const begin = await this.unary<Record<string, unknown>, Record<string, unknown>>(
       'BeginGrokBotAttachmentUpload',
@@ -373,7 +382,7 @@ export class GrokConnectClient {
         supports_store_attachment_refs: true,
         supports_multipart: true,
         sha256_hex: sha256Hex
-      }
+      }, 'grokbot', signal
     )
 
     const modeRaw = begin['mode']
@@ -395,7 +404,7 @@ export class GrokConnectClient {
         fileName: req.fileName,
         contentType: req.mimeType || 'application/octet-stream',
         bytes: req.bytes
-      })
+      }, signal)
       return {
         alias: boxFile.path || boxFile.name,
         fileName: req.fileName,
@@ -431,7 +440,7 @@ export class GrokConnectClient {
         {
           upload_token: uploadToken,
           parts: partChecksums
-        }
+        }, 'grokbot', signal
       )
       const parts = Array.isArray(presigned['parts'])
         ? (presigned['parts'] as Array<Record<string, unknown>>)
@@ -451,7 +460,8 @@ export class GrokConnectClient {
         const putRes = await this.fetchImpl(target.url, {
           method: 'PUT',
           headers: { ...(target.headers ?? {}) },
-          body: req.bytes.subarray(offset, offset + size)
+          body: req.bytes.subarray(offset, offset + size),
+          signal
         })
         if (!putRes.ok) {
           throw new Error(`Attachment multipart PUT failed (${putRes.status})`)
@@ -466,7 +476,7 @@ export class GrokConnectClient {
           {
             upload_token: uploadToken,
             parts: [{ part_number: 1, checksum_sha256: sumB64 }]
-          }
+          }, 'grokbot', signal
         )
         target = (presigned['put'] ??
           (Array.isArray(presigned['parts'])
@@ -484,7 +494,8 @@ export class GrokConnectClient {
       const putRes = await this.fetchImpl(target.url, {
         method: 'PUT',
         headers,
-        body: req.bytes
+        body: req.bytes,
+        signal
       })
       if (!putRes.ok) {
         throw new Error(`Attachment PUT failed (${putRes.status})`)
@@ -493,7 +504,7 @@ export class GrokConnectClient {
 
     const done = await this.unary<Record<string, unknown>, Record<string, unknown>>(
       'CompleteGrokBotAttachmentUpload',
-      { upload_token: uploadToken }
+      { upload_token: uploadToken }, 'grokbot', signal
     )
     const doneRefusal = done['refusal']
     if (
@@ -520,7 +531,7 @@ export class GrokConnectClient {
     fileName: string
     contentType?: string
     bytes: Buffer
-  }): Promise<{ name: string; path: string }> {
+  }, signal?: AbortSignal): Promise<{ name: string; path: string }> {
     const sha256Hex = createHash('sha256').update(req.bytes).digest('hex')
     const contentType = req.contentType || 'application/octet-stream'
     const begin = await this.unary<Record<string, unknown>, Record<string, unknown>>(
@@ -531,7 +542,7 @@ export class GrokConnectClient {
         size_bytes: String(req.bytes.byteLength),
         sha256_hex: sha256Hex,
         content_type: contentType
-      }
+      }, 'grokbot', signal
     )
     const uploadToken = String(begin['uploadToken'] ?? begin['upload_token'] ?? '')
     const putUrl = String(begin['url'] ?? '')
@@ -547,7 +558,8 @@ export class GrokConnectClient {
     const putRes = await this.fetchImpl(putUrl, {
       method: 'PUT',
       headers,
-      body: req.bytes
+      body: req.bytes,
+      signal
     })
     if (!putRes.ok) {
       throw new Error(`Agent file PUT failed (${putRes.status})`)
@@ -557,7 +569,7 @@ export class GrokConnectClient {
       {
         agent_id: req.agentId,
         upload_token: uploadToken
-      }
+      }, 'grokbot', signal
     )
     const fileObj = (finished['file'] ?? {}) as Record<string, unknown>
     const finalName = String(
@@ -569,14 +581,14 @@ export class GrokConnectClient {
     }
   }
 
-  resolveAttachmentReads(req: { agentId: string; sessionId?: string; paths: string[] }) {
+  resolveAttachmentReads(req: { agentId: string; sessionId?: string; paths: string[] }, signal?: AbortSignal) {
     return this.unary<Record<string, unknown>, Record<string, unknown>>(
       'ResolveGrokBotAttachmentReads',
       {
         agent_id: req.agentId,
         ...(req.sessionId ? { session_id: req.sessionId } : {}),
         paths: req.paths
-      }
+      }, 'grokbot', signal
     )
   }
 
@@ -770,6 +782,7 @@ export class GrokConnectClient {
     },
     signal?: AbortSignal
   ): AsyncGenerator<Record<string, unknown>, void, void> {
+    signal?.throwIfAborted()
     const url = `${this.baseUrl}/${GROK_SERVICE}/WatchGrokBotTranscripts`
     const headers = {
       ...buildGrokConnectHeaders(this.opts),
@@ -781,10 +794,14 @@ export class GrokConnectClient {
       include_unlisted_agents: req.includeUnlistedAgents ?? true,
       inline_body_max_bytes: req.inlineBodyMaxBytes ?? 262_144
     }
+    const payload = new TextEncoder().encode(JSON.stringify(body))
+    const envelope = new Uint8Array(5 + payload.length)
+    new DataView(envelope.buffer).setUint32(1, payload.length)
+    envelope.set(payload, 5)
     const res = await this.fetchImpl(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify(body),
+      body: envelope,
       signal
     })
     if (!res.ok) {
@@ -800,19 +817,53 @@ export class GrokConnectClient {
     }
     if (!res.body) return
     const reader = res.body.getReader()
+    const cancel = () => { void reader.cancel().catch(() => undefined) }
+    signal?.addEventListener('abort', cancel, { once: true })
     const decoder = new TextDecoder()
-    let buffer = Buffer.alloc(0)
+    const header = Buffer.alloc(5)
+    let chunks: Buffer[] = []
+    let bufferedBytes = 0
     try {
       while (true) {
+        signal?.throwIfAborted()
         const { done, value } = await reader.read()
+        signal?.throwIfAborted()
         if (done) break
-        buffer = Buffer.concat([buffer, Buffer.from(value)])
-        while (buffer.length >= 5) {
-          const flags = buffer[0]!
-          const len = buffer.readUInt32BE(1)
-          if (buffer.length < 5 + len) break
-          const payload = buffer.subarray(5, 5 + len)
-          buffer = buffer.subarray(5 + len)
+        if (value.byteLength > 0) {
+          chunks.push(Buffer.from(value))
+          bufferedBytes += value.byteLength
+        }
+        while (bufferedBytes >= 5) {
+          signal?.throwIfAborted()
+          if (chunks[0]!.length >= 5) {
+            chunks[0]!.copy(header, 0, 0, 5)
+          } else {
+            let copied = 0
+            for (const chunk of chunks) {
+              const count = Math.min(chunk.length, 5 - copied)
+              chunk.copy(header, copied, 0, count)
+              copied += count
+              if (copied === 5) break
+            }
+          }
+          const flags = header[0]!
+          const len = header.readUInt32BE(1)
+          if (len > MAX_WATCH_FRAME_BYTES) {
+            throw new GrokConnectError(
+              0,
+              `Watch frame length ${len} exceeds the ${MAX_WATCH_FRAME_BYTES}-byte limit`,
+              'frame_too_large'
+            )
+          }
+          const frameLength = 5 + len
+          if (bufferedBytes < frameLength) break
+          if (chunks.length > 1) {
+            chunks = [Buffer.concat(chunks, bufferedBytes)]
+          }
+          const frame = chunks[0]!
+          const payload = Buffer.from(frame.subarray(5, frameLength))
+          bufferedBytes -= frameLength
+          chunks = bufferedBytes > 0 ? [frame.subarray(frameLength)] : []
           if (flags & 0x02) {
             if (payload.length) {
               try {
@@ -841,11 +892,9 @@ export class GrokConnectClient {
         }
       }
     } finally {
-      try {
-        reader.releaseLock()
-      } catch {
-        /* ignore */
-      }
+      signal?.removeEventListener('abort', cancel)
+      await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
     }
   }
 }

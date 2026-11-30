@@ -73,6 +73,14 @@ export const PLATFORM_INSPECTORS: Record<PlatformId, PlatformInspectorSpec> = {
       { id: 'library', label: 'Pages' }
     ]
   },
+  gemini: {
+    platformId: 'gemini',
+    displayName: 'Google Gemini',
+    protocolLabel: 'Gemini API · REST + SSE',
+    supportsWebSession: true,
+    supportsQuickNewConversation: true,
+    tabs: [{ id: 'overview', label: 'Overview' }]
+  },
   hermes: {
     platformId: 'hermes',
     displayName: 'Hermes',
@@ -93,6 +101,31 @@ export const PLATFORM_INSPECTORS: Record<PlatformId, PlatformInspectorSpec> = {
     tabs: [
       { id: 'overview', label: 'Overview' },
       { id: 'computer', label: 'Environments' },
+      { id: 'members', label: 'Agents' }
+    ]
+  },
+  cue: {
+    platformId: 'cue',
+    displayName: 'Cue',
+    protocolLabel: 'Connect-RPC + WS · Cue Native',
+    supportsWebSession: true,
+    supportsQuickNewConversation: false,
+    tabs: [
+      { id: 'overview', label: 'Overview' },
+      { id: 'library', label: 'Library' },
+      { id: 'computer', label: 'Computer' },
+      { id: 'members', label: 'Agents' }
+    ]
+  },
+  'ds-bot': {
+    platformId: 'ds-bot',
+    displayName: 'DS Bot',
+    protocolLabel: 'DSH Native · Noise Relay · MCP',
+    supportsWebSession: false,
+    supportsQuickNewConversation: false,
+    tabs: [
+      { id: 'overview', label: 'Overview' },
+      { id: 'memory', label: 'Memory' },
       { id: 'members', label: 'Agents' }
     ]
   }

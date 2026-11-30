@@ -1,7 +1,9 @@
-import { type ReactNode, memo, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { type ReactNode, Fragment, createElement, memo, useEffect, useMemo, useRef, useState } from 'react'
+import { Check, Copy, Download, Image as ImageIcon, X, ZoomIn } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { t } from '@/lib/i18n'
+import { usePrefsStore } from '@/store/prefsStore'
 
 /**
  * Full-featured native Markdown renderer for Muse / Grok Bot replies & reports:
@@ -14,7 +16,124 @@ import { t } from '@/lib/i18n'
  * - Inline: **bold**, *italic*, ~~strikethrough~~, `code`, [label](url), ![alt](img), bare https:// URLs
  */
 
+function InlineMarkdownImage({ src, alt }: { src: string; alt: string }) {
+  useDesktopLocale()
+  const [zoomed, setZoomed] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    if (!zoomed) return
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomed(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [zoomed])
+
+  const filename =
+    alt.trim() ||
+    (src.startsWith('data:') ? 'image.png' : src.split(/[?#]/, 1)[0]?.split('/').pop() || 'image.png')
+
+  const saveImage = () => {
+    const a = document.createElement('a')
+    a.href = src
+    a.download = filename
+    if (/^https?:\/\//i.test(src)) {
+      a.target = '_blank'
+      a.rel = 'noreferrer'
+    }
+    a.click()
+  }
+
+  if (failed) {
+    return (
+      <span className="my-1 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] text-ink-secondary">
+        <ImageIcon className="size-3.5 text-ink-muted" aria-hidden />
+        <a href={src} target="_blank" rel="noreferrer" className="max-w-60 truncate underline">
+          {alt || filename}
+        </a>
+      </span>
+    )
+  }
+
+  return (
+    <>
+      <span className="group/mdimg relative my-1.5 inline-block max-w-full overflow-hidden rounded-xl border border-line bg-sunken/30 align-top">
+        <button
+          type="button"
+          onClick={() => setZoomed(true)}
+          className="block cursor-zoom-in"
+          title={desktopCopy("点击放大查看", "Click to zoom in")}
+        >
+          <img
+            src={src}
+            alt={alt}
+            onError={() => setFailed(true)}
+            className="max-h-72 max-w-full object-contain"
+          />
+        </button>
+        <span className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity group-hover/mdimg:opacity-100">
+          <button
+            type="button"
+            onClick={() => setZoomed(true)}
+            title={desktopCopy("放大查看", "Zoom In")}
+            className="pointer-events-auto grid size-7 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm hover:bg-black/75"
+          >
+            <ZoomIn className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={saveImage}
+            title={desktopCopy("保存图片", "Save Picture")}
+            className="pointer-events-auto grid size-7 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm hover:bg-black/75"
+          >
+            <Download className="size-3.5" />
+          </button>
+        </span>
+      </span>
+      {zoomed && (
+        <span
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setZoomed(false)}
+        >
+          <span
+            className="mb-3 flex w-full max-w-4xl items-center justify-between gap-3 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="truncate text-[13px] font-medium text-white/90">{filename}</span>
+            <span className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={saveImage}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-white/25"
+              >
+                <Download className="size-3.5" />{desktopCopy(" 保存图片", " Save Picture")}</button>
+              <button
+                type="button"
+                aria-label={desktopCopy("关闭预览", "Close Preview")}
+                onClick={() => setZoomed(false)}
+                className="grid size-8 place-items-center rounded-full bg-white/15 text-white hover:bg-white/25"
+              >
+                <X className="size-4" />
+              </button>
+            </span>
+          </span>
+          <img
+            src={src}
+            alt={alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[82vh] max-w-[90vw] rounded-xl object-contain shadow-2xl"
+          />
+        </span>
+      )}
+    </>
+  )
+}
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  useDesktopLocale()
   const [copied, setCopied] = useState(false)
 
   const onCopy = () => {
@@ -37,7 +156,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
         >
           {copied ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
-          {copied ? '已复制' : t('Copy')}
+          {copied ? desktopCopy("已复制", "Copied") : t('Copy')}
         </button>
       </div>
       <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] text-ink">
@@ -47,44 +166,166 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   )
 }
 
+type InlineLink = { end: number; bracket: number; closeLabel: number; image: boolean }
+
+/** Scan at a candidate opener. Null means the rest of the text has no links. */
+export function createInlineLinkScanner(text: string) {
+  let closeLabel = -1
+  let closeUrl = -1
+  let nextBracket = text.indexOf('[')
+  let exhausted = false
+
+  return (from: number): InlineLink | null | undefined => {
+    if (exhausted) return null
+    if (nextBracket !== -1 && nextBracket < from) nextBracket = text.indexOf('[', from)
+    const bracket = nextBracket
+    if (bracket === -1) return null
+    const image = bracket === from + 1 && text[from] === '!'
+    if (bracket !== from && !image) return
+    if (closeLabel < bracket) closeLabel = text.indexOf(']', bracket + 1)
+    if (closeLabel === -1) {
+      exhausted = true
+      return null
+    }
+    const urlStart = closeLabel + 2
+    if (text[closeLabel + 1] === '(' && (image || closeLabel > bracket + 1)) {
+      if (closeUrl < urlStart) closeUrl = text.indexOf(')', urlStart)
+      if (closeUrl === -1) {
+        exhausted = true
+        return null
+      }
+      if (closeUrl > urlStart) return { end: closeUrl + 1, bracket, closeLabel, image }
+    }
+    nextBracket = text.indexOf('[', closeLabel + 1)
+  }
+}
+
 function renderInline(
   text: string,
   keyPrefix: string,
-  onFileLinkClick?: (path: string, label: string) => void
+  onFileLinkClick?: (path: string, label: string) => void,
+  suppressWorkspaceImages?: boolean,
+  onLinkClick?: (href: string, label: string) => boolean
 ): ReactNode[] {
   const nodes: ReactNode[] = []
-  // Match image ![alt](url), link [label](url), **bold**, ~~strike~~, *italic*, `code`, or bare https:// URL
-  const re =
-    /(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*|https?:\/\/[^\s<>)]+)/g
+  const scanLink = createInlineLinkScanner(text)
+  const bareUrl = /https?:\/\/[^\s<>)]+/y
+  const candidates = /[*!\[`~h]/g
+  const afterUnmatchedBrackets = /[*`~h]/g
+  let nextStar = -1
+  let nextTilde = -1
+  let nextBacktick = -1
+  let nextNewline = -1
   let last = 0
-  let match: RegExpExecArray | null
   let i = 0
 
-  while ((match = re.exec(text)) !== null) {
-    if (match.index > last) {
-      nodes.push(text.slice(last, match.index))
+  let match: RegExpExecArray | null
+  let tokenStart = candidates
+  while ((match = tokenStart.exec(text))) {
+    const start = match.index
+    let end = start
+    let link: InlineLink | undefined
+    switch (match[0]) {
+      case '[':
+      case '!': {
+        if (match[0] === '!' && text[start + 1] !== '[') continue
+        const candidate = scanLink(start)
+        link = candidate ?? undefined
+        if (link) end = link.end
+        if (candidate === null) {
+          tokenStart = afterUnmatchedBrackets
+          tokenStart.lastIndex = start + 1
+        }
+        break
+      }
+      case '*': {
+        const bold = text[start + 1] === '*'
+        const content = start + (bold ? 2 : 1)
+        if (nextStar < content) nextStar = text.indexOf('*', content)
+        if (nextStar <= content) continue
+        if (bold) {
+          if (text[nextStar + 1] === '*') end = nextStar + 2
+        } else {
+          if (nextNewline < content) {
+            const index = text.indexOf('\n', content)
+            nextNewline = index === -1 ? text.length : index
+          }
+          if (nextStar < nextNewline) end = nextStar + 1
+        }
+        break
+      }
+      case '~': {
+        if (text[start + 1] !== '~') continue
+        const content = start + 2
+        if (nextTilde < content) nextTilde = text.indexOf('~', content)
+        if (nextTilde > content && text[nextTilde + 1] === '~') end = nextTilde + 2
+        break
+      }
+      case '`':
+        if (nextBacktick < start + 1) nextBacktick = text.indexOf('`', start + 1)
+        if (nextBacktick > start + 1) end = nextBacktick + 1
+        break
+      case 'h':
+        bareUrl.lastIndex = start
+        if (bareUrl.test(text)) end = bareUrl.lastIndex
+        break
     }
-    const token = match[0]!
-    if (token.startsWith('![')) {
-      const m = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(token)
-      const alt = m?.[1] ?? ''
-      const url = m?.[2]?.trim() ?? ''
-      if (/^https?:\/\/|^data:image\//i.test(url)) {
+    if (end === start) continue
+    const token = link ? '' : text.slice(start, end)
+    const label = link ? text.slice(link.bracket + 1, link.closeLabel) : ''
+    const href = link ? text.slice(link.closeLabel + 2, link.end - 1).trim() : ''
+    if (start > last) {
+      nodes.push(text.slice(last, start))
+    }
+    if (link?.image) {
+      const alt = label
+      const url = href
+      if (/^data:video\//i.test(url) || (/^https?:\/\//i.test(url) && /\.(mp4|m4v|webm|mov|mkv)(?:[?#].*)?$/i.test(url))) {
         nodes.push(
-          <img
-            key={`${keyPrefix}-img-${i}`}
+          <video
+            key={`${keyPrefix}-vid-${i}`}
+            controls
+            playsInline
+            preload="metadata"
             src={url}
-            alt={alt}
-            className="my-1.5 max-h-72 max-w-full rounded-lg border border-line object-contain"
+            className="my-1.5 max-h-72 w-full max-w-md rounded-lg border border-line bg-black"
           />
         )
+      } else if (/^data:audio\//i.test(url) || (/^https?:\/\//i.test(url) && /\.(mp3|m4a|aac|wav|ogg|oga|flac)(?:[?#].*)?$/i.test(url))) {
+        nodes.push(
+          <audio
+            key={`${keyPrefix}-aud-${i}`}
+            controls
+            preload="metadata"
+            src={url}
+            className="my-1.5 w-full max-w-md"
+          />
+        )
+      } else if (/^https?:\/\/|^data:image\//i.test(url)) {
+        nodes.push(<InlineMarkdownImage key={`${keyPrefix}-img-${i}`} src={url} alt={alt} />)
+      } else if (/^\/?(?:fs\/raw\/)?workspace\//i.test(url) || /\.(png|jpe?g|gif|webp|svg)(?:[?#].*)?$/i.test(url)) {
+        if (!suppressWorkspaceImages) {
+          const cleanPath = url.replace(/^\/?fs\/raw\//i, '').replace(/^\/+/, '')
+          const label = alt || cleanPath.split('/').pop() || cleanPath
+          if (onFileLinkClick) {
+            nodes.push(
+              <button
+                key={`${keyPrefix}-wimg-${i}`}
+                type="button"
+                onClick={() => onFileLinkClick(cleanPath, label)}
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-accent-50/80 px-2 py-0.5 font-mono text-[12px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+              >
+                🖼️ {label}
+              </button>
+            )
+          } else {
+            nodes.push(label)
+          }
+        }
       } else {
-        nodes.push(token)
+        nodes.push(text.slice(start, end))
       }
-    } else if (token.startsWith('[')) {
-      const m = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
-      const label = m?.[1] ?? token
-      const href = m?.[2]?.trim() ?? ''
+    } else if (link) {
       if (/^https?:\/\//i.test(href)) {
         nodes.push(
           <a
@@ -92,6 +333,11 @@ function renderInline(
             href={href}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => {
+              if (onLinkClick?.(href, label)) {
+                e.preventDefault()
+              }
+            }}
             className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
           >
             {label}
@@ -100,7 +346,7 @@ function renderInline(
       } else if (
         onFileLinkClick &&
         (href.startsWith('workspace/') ||
-          /^(sediment|dotfile|dotatt|harkatt|harkfile):\/\//i.test(href) ||
+          /^(sediment|dotfile|dotatt|harkatt|harkfile|grokatt|grokstore|grokdoc):\/\//i.test(href) ||
           /\.(md|markdown|txt|json|csv|html|htm|pdf|png|jpe?g|gif|webp|svg|py|ts|tsx|js|sh|sql|yaml|yml)$/i.test(href))
       ) {
         nodes.push(
@@ -122,13 +368,24 @@ function renderInline(
             ⚡ {label}
           </span>
         )
+      } else if (onLinkClick && href) {
+        nodes.push(
+          <button
+            key={`${keyPrefix}-act-${i}`}
+            type="button"
+            onClick={() => onLinkClick(href, label)}
+            className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
+          >
+            {label}
+          </button>
+        )
       } else {
         nodes.push(label)
       }
     } else if (token.startsWith('**')) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-ink">
-          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick)}
+          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick)}
         </strong>
       )
     } else if (token.startsWith('~~')) {
@@ -148,7 +405,7 @@ function renderInline(
             key={`${keyPrefix}-fc-${i}`}
             type="button"
             onClick={() => onFileLinkClick(inner.replace(/^\/+/, ''), inner)}
-            title="点击原生打开预览"
+            title={desktopCopy("点击原生打开预览", "Click to open a raw preview")}
             className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[0.9em] text-accent-600 underline decoration-dotted underline-offset-2 hover:bg-hover"
           >
             {inner}
@@ -174,6 +431,11 @@ function renderInline(
           href={token}
           target="_blank"
           rel="noreferrer"
+          onClick={(e) => {
+            if (onLinkClick?.(token, token)) {
+              e.preventDefault()
+            }
+          }}
           className="break-all text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
         >
           {token}
@@ -182,7 +444,8 @@ function renderInline(
     } else {
       nodes.push(token)
     }
-    last = match.index + token.length
+    last = end
+    tokenStart.lastIndex = end
     i += 1
   }
   if (last < text.length) nodes.push(text.slice(last))
@@ -208,8 +471,15 @@ function splitTableCells(line: string): string[] {
     .map((c) => c.trim())
 }
 
-function renderBlocks(text: string, onFileLinkClick?: (path: string, label: string) => void): ReactNode[] {
-  const cleaned = text.replace(/\[\[hatch_widget:[^\]]+\]\]/g, '').replace(/\r\n/g, '\n')
+function renderBlocks(
+  text: string,
+  onFileLinkClick?: (path: string, label: string) => void,
+  suppressWorkspaceImages?: boolean,
+  onLinkClick?: (href: string, label: string) => boolean
+): ReactNode[] {
+  const inline = (s: string, key: string) =>
+    renderInline(s, key, onFileLinkClick, suppressWorkspaceImages, onLinkClick)
+  const cleaned = removeHatchWidgets(text).replace(/\r\n/g, '\n')
   const lines = cleaned.split('\n')
   const blocks: ReactNode[] = []
   let i = 0
@@ -253,7 +523,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
               : 'mt-1.5 mb-0.5 text-[13.5px] font-semibold text-ink'
       blocks.push(
         <div key={`h-${block++}`} className={cls}>
-          {renderInline(heading[2]!, `h${block}`, onFileLinkClick)}
+          {inline(heading[2]!, `h${block}`)}
         </div>
       )
       i += 1
@@ -276,7 +546,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
               <tr className="border-b border-line bg-sunken/60">
                 {headers.map((h, hi) => (
                   <th key={hi} className="px-3 py-1.5 font-semibold text-ink">
-                    {renderInline(h, `th-${block}-${hi}`, onFileLinkClick)}
+                    {inline(h, `th-${block}-${hi}`)}
                   </th>
                 ))}
               </tr>
@@ -286,7 +556,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
                 <tr key={ri} className="hover:bg-hover/40">
                   {headers.map((_, ci) => (
                     <td key={ci} className="px-3 py-1.5 text-ink-secondary">
-                      {renderInline(r[ci] ?? '', `td-${block}-${ri}-${ci}`, onFileLinkClick)}
+                      {inline(r[ci] ?? '', `td-${block}-${ri}-${ci}`)}
                     </td>
                   ))}
                 </tr>
@@ -310,7 +580,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
           key={`q-${block++}`}
           className="my-1.5 border-l-[3px] border-line-strong pl-3 text-ink-secondary italic"
         >
-          {renderInline(qLines.join('\n'), `q${block}`, onFileLinkClick)}
+          {inline(qLines.join('\n'), `q${block}`)}
         </blockquote>
       )
       continue
@@ -333,14 +603,14 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
                 className="mt-1 size-3.5 shrink-0 rounded border-line accent-accent-600"
               />
               <span className={cn(checked && 'text-ink-muted line-through')}>
-                {renderInline(taskMatch[2]!, `li${block}-${items.length}`, onFileLinkClick)}
+                {inline(taskMatch[2]!, `li${block}-${items.length}`)}
               </span>
             </li>
           )
         } else {
           items.push(
             <li key={`li-${block}-${items.length}`} className="leading-[1.55]">
-              {renderInline(rawItem, `li${block}-${items.length}`, onFileLinkClick)}
+              {inline(rawItem, `li${block}-${items.length}`)}
             </li>
           )
         }
@@ -361,7 +631,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
         const itemText = (lines[i] ?? '').replace(/^\s*\d+\.\s+/, '')
         items.push(
           <li key={`oli-${block}-${items.length}`} className="leading-[1.55]">
-            {renderInline(itemText, `oli${block}-${items.length}`, onFileLinkClick)}
+            {inline(itemText, `oli${block}-${items.length}`)}
           </li>
         )
         i += 1
@@ -399,7 +669,7 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
     }
     blocks.push(
       <p key={`p-${block++}`} className="my-1 whitespace-pre-wrap leading-[1.6] first:mt-0 last:mb-0">
-        {renderInline(para.join('\n'), `p${block}`, onFileLinkClick)}
+        {inline(para.join('\n'), `p${block}`)}
       </p>
     )
   }
@@ -407,17 +677,144 @@ function renderBlocks(text: string, onFileLinkClick?: (path: string, label: stri
   return blocks
 }
 
+function removeHatchWidgets(text: string): string {
+  const prefix = '[[hatch_widget:'
+  const pieces: string[] = []
+  let consumed = 0
+  let from = 0
+  let close = -1
+  for (let start = text.indexOf(prefix); start !== -1; start = text.indexOf(prefix, from)) {
+    const content = start + prefix.length
+    if (close < content) close = text.indexOf(']', content)
+    if (close === -1) break
+    if (close > content && text[close + 1] === ']') {
+      pieces.push(text.slice(consumed, start))
+      consumed = close + 2
+      from = consumed
+    } else {
+      from = close + 1
+    }
+  }
+  if (consumed === 0) return text
+  pieces.push(text.slice(consumed))
+  return pieces.join('')
+}
+
+interface MarkdownBlockOptions {
+  locale: string
+  onFileLinkClick?: (path: string, label: string) => void
+  suppressWorkspaceImages?: boolean
+  onLinkClick?: (href: string, label: string) => boolean
+}
+
+const BLOCK_CACHE_LIMIT = 400
+const blockCache = new Map<string, ReactNode[]>()
+const handlerIds = new WeakMap<Function, number>()
+let nextHandlerId = 1
+
+function handlerId(fn?: Function): number {
+  if (!fn) return 0
+  let id = handlerIds.get(fn)
+  if (!id) {
+    id = nextHandlerId++
+    handlerIds.set(fn, id)
+  }
+  return id
+}
+
+function cachedBlock(key: string, parse: () => ReactNode[]): ReactNode[] {
+  const hit = blockCache.get(key)
+  if (hit) {
+    blockCache.delete(key)
+    blockCache.set(key, hit)
+    return hit
+  }
+  const nodes = parse()
+  blockCache.set(key, nodes)
+  if (blockCache.size > BLOCK_CACHE_LIMIT) {
+    blockCache.delete(blockCache.keys().next().value!)
+  }
+  return nodes
+}
+
+/**
+ * Blocks separated by a blank line outside a fenced code block never change
+ * when more text is appended, so streaming only re-parses the trailing block.
+ */
+export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions): ReactNode[] {
+  const cleaned = removeHatchWidgets(text).replace(/\r\n/g, '\n')
+  const lines = cleaned.split('\n')
+  const flags = `${options.locale}|${handlerId(options.onFileLinkClick)}|${options.suppressWorkspaceImages ? 1 : 0}|${handlerId(options.onLinkClick)}`
+  const out: ReactNode[] = []
+  let blockStart = 0
+  let hasContent = false
+  let inFence = false
+  let key = 0
+
+  const append = (from: number, to: number, cacheable: boolean) => {
+    if (from >= to) return
+    const slice = lines.slice(from, to).join('\n')
+    const nodes = cacheable
+      ? cachedBlock(`${flags}|${slice}`, () => renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick))
+      : renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick)
+    out.push(createElement(Fragment, { key: key++ }, nodes))
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (line.trimStart().startsWith('```')) inFence = !inFence
+    if (!inFence && !line.trim()) {
+      if (hasContent) {
+        append(blockStart, i, true)
+        blockStart = i + 1
+        hasContent = false
+      }
+    } else if (line.trim()) {
+      hasContent = true
+    }
+  }
+  append(blockStart, lines.length, false)
+  return out
+}
+
 export const MarkdownText = memo(function MarkdownText({
   text,
   className,
-  onFileLinkClick
+  onFileLinkClick,
+  suppressWorkspaceImages,
+  onLinkClick
 }: {
   text: string
   className?: string
   onFileLinkClick?: (path: string, label: string) => void
+  suppressWorkspaceImages?: boolean
+  onLinkClick?: (href: string, label: string) => boolean
 }) {
-  if (!/[*_`#\-|>~\[\]]|\n\d+\.|https?:\/\//.test(text) && !text.includes('```')) {
+  const locale = usePrefsStore((s) => s.locale)
+  const handlersRef = useRef({ onFileLinkClick, onLinkClick })
+  handlersRef.current = { onFileLinkClick, onLinkClick }
+  const [dispatchers] = useState(() => ({
+    fileLink: (path: string, label: string) => handlersRef.current.onFileLinkClick?.(path, label),
+    link: (href: string, label: string) => handlersRef.current.onLinkClick?.(href, label) ?? false
+  }))
+  const hasFileLink = Boolean(onFileLinkClick)
+  const hasLink = Boolean(onLinkClick)
+  const plain = !/[*_`#\-|>~\[\]]|\n\d+\.|https?:\/\//.test(text) && !text.includes('```')
+  const nodes = useMemo(
+    () => plain ? null : renderMarkdownBlocks(text, {
+      locale,
+      onFileLinkClick: hasFileLink ? dispatchers.fileLink : undefined,
+      suppressWorkspaceImages,
+      onLinkClick: hasLink ? dispatchers.link : undefined
+    }),
+    [plain, text, locale, hasFileLink, hasLink, suppressWorkspaceImages, dispatchers]
+  )
+  if (plain) {
     return <span className={cn('whitespace-pre-wrap break-words', className)}>{text}</span>
   }
-  return <div className={cn('break-words [&_p+p]:mt-2', className)}>{renderBlocks(text, onFileLinkClick)}</div>
+  return (
+    <div className={cn('break-words [&_p+p]:mt-2', className)}>
+      {nodes}
+    </div>
+  )
 })

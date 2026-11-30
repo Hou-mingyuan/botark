@@ -1,9 +1,13 @@
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useState } from 'react'
+import { asObj } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { TextInput } from '@/components/ui/Field'
+import { Select } from '@/components/ui/Select'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -27,10 +31,6 @@ type PermState = {
   activeGrants: ActiveGrant[]
   raw: Record<string, unknown>
   rows: Array<{ key: string; label: string; value: string }>
-}
-
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
 }
 
 function pickDefaults(settingsRaw: unknown, permsRaw: unknown, activeRaw: unknown): PermState {
@@ -130,6 +130,7 @@ const MODES: Array<{ value: 'auto_allow' | 'always_ask'; label: () => string }> 
 ]
 
 export function PermissionsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [state, setState] = useState<PermState>({ activeGrants: [], raw: {}, rows: [] })
   const [network, setNetwork] = useState<'auto_allow' | 'always_ask' | ''>('')
   const [connector, setConnector] = useState<'auto_allow' | 'always_ask' | ''>('')
@@ -173,7 +174,7 @@ export function PermissionsSection({ accountId }: { accountId: string }) {
       setCanWrite(Boolean(n || c || settingsRaw || permsRaw))
     } catch (err) {
       setState({ activeGrants: [], raw: {}, rows: [] })
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
       setUnavailable(true)
       setCanWrite(false)
     } finally {
@@ -262,43 +263,33 @@ export function PermissionsSection({ accountId }: { accountId: string }) {
       count={state.activeGrants.length || state.rows.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
-      {hint && <p className="pb-1 text-[12px] text-ink-secondary">{hint}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
+      {hint && <p className="pb-1 text-[12px] text-ink-secondary">{desktopNotice(hint)}</p>}
       {unavailable && !canWrite ? (
         <EmptyLine>{t('Permissions unavailable')}</EmptyLine>
       ) : (
         <div className="flex flex-col gap-2.5">
           <div className="grid grid-cols-2 gap-2">
-            <label className="flex flex-col gap-1 text-[12px]">
+            <div className="flex flex-col gap-1 text-[12px]">
               <span className="font-medium text-ink">{t('Network default')}</span>
-              <select
+              <Select
+                size="xs"
                 value={network}
-                onChange={(e) => setNetwork(e.target.value as typeof network)}
-                className="rounded-lg border border-line bg-surface px-2 py-1 text-[12px] text-ink"
-              >
-                <option value="">{t('Permissions unavailable')}</option>
-                {MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label()}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-[12px]">
+                onValueChange={(next) => setNetwork(next)}
+                placeholder={t('Permissions unavailable')}
+                options={MODES.map((m) => ({ value: m.value, label: m.label() }))}
+              />
+            </div>
+            <div className="flex flex-col gap-1 text-[12px]">
               <span className="font-medium text-ink">{t('Connector default')}</span>
-              <select
+              <Select
+                size="xs"
                 value={connector}
-                onChange={(e) => setConnector(e.target.value as typeof connector)}
-                className="rounded-lg border border-line bg-surface px-2 py-1 text-[12px] text-ink"
-              >
-                <option value="">{t('Permissions unavailable')}</option>
-                {MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label()}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={(next) => setConnector(next)}
+                placeholder={t('Permissions unavailable')}
+                options={MODES.map((m) => ({ value: m.value, label: m.label() }))}
+              />
+            </div>
           </div>
           <Button
             size="sm"
@@ -371,19 +362,22 @@ export function PermissionsSection({ accountId }: { accountId: string }) {
             <TextInput
               value={ruleHost}
               onChange={(e) => setRuleHost(e.target.value)}
-              placeholder="添加域名规则 (example.com)"
+              placeholder={desktopCopy("添加域名规则 (example.com)", "Add Domain Name Rule (example.com)")}
               aria-label="Host"
               className="h-7 flex-1 text-[12px]"
             />
-            <select
+            <Select
+              size="xs"
+              variant="pill"
               value={ruleMode}
-              onChange={(e) => setRuleMode(e.target.value as typeof ruleMode)}
-              className="rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-            >
-              <option value="allow">allow</option>
-              <option value="ask">ask</option>
-              <option value="deny">deny</option>
-            </select>
+              onValueChange={(next) => setRuleMode(next)}
+              className="w-24 shrink-0"
+              options={[
+                { value: 'allow', label: 'allow' },
+                { value: 'ask', label: 'ask' },
+                { value: 'deny', label: 'deny' }
+              ]}
+            />
             <Button size="sm" variant="secondary" disabled={saving || !ruleHost.trim()} onClick={addNetworkRule}>
               {t('Add')}
             </Button>

@@ -1,10 +1,13 @@
+import { currentHarkBrowser } from '@shared/harkBrowserPreview'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
+import type { HarkRequest } from '../../adapters/hark/harkRequests'
 import {
   HARK_CHANNELS,
   type HarkAuthStatus,
   type HarkImportCredentialsRequest,
   type HarkOpenLoginRequest,
-  type HarkRpcRequest,
   type HarkRpcResponse,
   type MuseMediaPartView,
   type MuseRichWidgetView,
@@ -23,20 +26,30 @@ import {
   getMainConversation,
   getProfile,
   importHarkCredentials,
-  isHarkReplyDone,
   listConversations,
+  pollHarkConversation,
   sendMessage,
   timezoneName,
   uploadHarkAttachment,
   watchHarkConversationSync,
   extractHandle,
   HarkApiError,
+  HarkRequestTimeout,
+  HarkConversationSyncState,
+  preparedSessionForAccount,
+  readHarkStream,
+  registerHarkViewStop,
+  withHarkCredentials,
   type HarkChatMessage,
   type HarkUploadedAttachment
 } from './harkClient'
-import { cancelHarkLogin, onHarkLoginEvent, openHarkLoginWindow } from './harkLogin'
+import { cancelHarkLogin, completeHarkCredentialImport, onHarkLoginEvent, openHarkLoginWindow } from './harkLogin'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
+import { guessMediaMimeFromName } from '../mediaMime'
 import { probeHarkSession } from './harkSession'
+import { harkWebViewUrlAfterSignIn } from './harkWebView'
+import { reloadAccountWebViews } from '../webViewIpc'
+import { harkCreateProjectBody, harkProjectId } from '@shared/harkProjects'
 
 function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
   if (!msg.toolCalls || msg.toolCalls.length === 0) return undefined
@@ -55,22 +68,28 @@ function mapHarkTools(msg: HarkChatMessage): MuseToolCallView[] | undefined {
 
 function mapHarkMedia(msg: HarkChatMessage): MuseMediaPartView[] | undefined {
   if (!msg.artifacts || msg.artifacts.length === 0) return undefined
-  return msg.artifacts.map((a) => {
+  const out: MuseMediaPartView[] = []
+  const seen = new Set<string>()
+  for (const a of msg.artifacts) {
     const path = a.downloadUrl || (a.s3Key ? `harkatt://${a.s3Key}` : a.path)
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    const name = a.name || a.path.split(/[?#]/, 1)[0]?.split('/').pop() || 'artifact'
+    const mimeType = a.mimeType || guessMediaMimeFromName(name || a.path)
     const isImg =
-      (a.mimeType && a.mimeType.startsWith('image/')) ||
-      /\.(png|jpe?g|gif|webp|svg)$/i.test(a.name || a.path || '')
-    return {
+      Boolean(mimeType && mimeType.toLowerCase().startsWith('image/')) ||
+      /\.(png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#].*)?$/i.test(name || a.path || '')
+    out.push({
       kind: isImg ? 'image' : 'file',
       path,
-      name: a.name || a.path.split('/').pop() || 'artifact',
-      mimeType: a.mimeType,
-      sizeBytes: a.sizeBytes
-    }
-  })
+      name,
+      mimeType
+    })
+  }
+  return out.length > 0 ? out : undefined
 }
 
-function mapHarkRichWidgets(msg: HarkChatMessage): MuseRichWidgetView[] | undefined {
+export function mapHarkRichWidgets(msg: HarkChatMessage): MuseRichWidgetView[] | undefined {
   if (!msg.actions || msg.actions.length === 0) return undefined
   return [
     {
@@ -79,10 +98,83 @@ function mapHarkRichWidgets(msg: HarkChatMessage): MuseRichWidgetView[] | undefi
       text: '',
       buttons: msg.actions.map((a) => ({
         label: a.label || `Connect ${a.connector ?? ''}`,
-        actionText: a.connector ? `Connect ${a.connector}` : a.label
+        actionText: a.connector ? `Connect ${a.connector}` : a.label,
+        // The renderer asks Hark for the provider's auth link on click instead of posting the action text.
+        ...(a.connector ? { command: `hark:connect:${a.connector}` } : {})
       }))
     }
   ]
+}
+
+function historyView(messages: HarkChatMessage[]) {
+  return messages.map((m) => ({
+    ...m, media: !/^user$/i.test(m.role) ? mapHarkMedia(m) : undefined,
+    richWidgets: !/^user$/i.test(m.role) ? mapHarkRichWidgets(m) : undefined
+  }))
+}
+
+const visibleProjects = new Map<number, { subscription: string; accountId: string; stop: () => void }>()
+const activeRequests = new Map<string, { accountId: string; controller: AbortController }>()
+
+function observeProject(event: IpcMainInvokeEvent, req: Extract<HarkRequest, { op: 'observeProject' }>) {
+  const sender = event.sender
+  visibleProjects.get(sender.id)?.stop()
+  const controller = new AbortController()
+  const signal = controller.signal
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const stop = () => {
+    controller.abort()
+    unregister()
+    clearTimeout(timer)
+    sender.off('destroyed', stop)
+    sender.off('did-navigate', stop)
+    if (visibleProjects.get(senderId)?.stop === stop) visibleProjects.delete(senderId)
+  }
+  const unregister = registerHarkViewStop(req.accountId, stop)
+  const senderId = sender.id
+  visibleProjects.set(senderId, { accountId: req.accountId, subscription: req.subscription, stop })
+  sender.once('destroyed', stop)
+  sender.once('did-navigate', stop)
+  void (async () => {
+    const session = await preparedSessionForAccount(req.accountId)
+    const state = new HarkConversationSyncState()
+    const onFrame = (frame: string) => {
+      if (signal.aborted) return
+      const before = state.historyRevision
+      state.applyFrame(frame)
+      if (state.historyRevision === before || timer) return
+      timer = setTimeout(() => {
+        timer = undefined
+        if (signal.aborted || sender.isDestroyed()) return
+        sender.send(HARK_CHANNELS.event, {
+          type: 'projectHistory', accountId: req.accountId, conversationId: req.conversationId,
+          subscription: req.subscription, messages: historyView(state.orderedMessages()),
+          browserPreview: currentHarkBrowser(state.extractPanels())
+        })
+      }, 150)
+    }
+    const sseManager = randomUUID()
+    let dial = 'initial'
+    while (!signal.aborted) {
+      await readHarkStream(session, req.conversationId, sseManager, dial, signal, onFrame, undefined, true).catch(() => undefined)
+      dial = 'reconnect'
+      const pollManager = randomUUID()
+      let first = true
+      let cursor: string | undefined
+      let floor: string | undefined
+      for (let attempt = 0; attempt < 5 && !signal.aborted; attempt++) {
+        const page = await pollHarkConversation(session, req.conversationId, pollManager, { first, cursor, floor, signal })
+          .catch(() => null)
+        if (page && Array.isArray(page.frames)) {
+          first = false
+          cursor = page.cursor ?? cursor
+          floor = page.floor ?? floor
+          for (const frame of page.frames) onFrame(frame)
+        }
+        await delay(3000, undefined, { signal })
+      }
+    }
+  })().catch(() => { if (!signal.aborted) stop() })
 }
 
 function ownerWindow(event: IpcMainInvokeEvent): BrowserWindow | undefined {
@@ -98,24 +190,20 @@ function broadcast(payload: unknown): void {
 
 async function statusFor(accountId: string): Promise<HarkAuthStatus> {
   const hasProxy = Boolean(await loadAccountProxyUrl(accountId).catch(() => true))
-  const probe = await probeHarkSession(accountId)
-  if ('signedIn' in probe) return { accountId, signedIn: false, hasProxy }
-  return {
-    accountId,
-    signedIn: true,
-    handle: probe.handle,
-    displayName: probe.displayName,
-    hasProxy
-  }
+  return withHarkCredentials(accountId, async () => {
+    const probe = await probeHarkSession(accountId, { reportConnectionErrors: true })
+    if ('signedIn' in probe) return { accountId, signedIn: false, hasProxy }
+    return { accountId, signedIn: true, handle: probe.handle, displayName: probe.displayName, hasProxy }
+  })
 }
 
-async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
+async function runHarkRpc(req: HarkRequest, signal?: AbortSignal): Promise<HarkRpcResponse> {
   try {
     switch (req.op) {
       case 'authStatus':
         return { ok: true, data: await statusFor(req.accountId) }
       case 'getSession': {
-        const session = await getAuthSession(req.accountId)
+        const session = await withHarkCredentials(req.accountId, () => getAuthSession(req.accountId))
         const { handle, displayName } = extractHandle(session)
         // Never return raw session tokens to renderer.
         return {
@@ -133,16 +221,33 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
         return { ok: true, data: await getProfile(req.accountId) }
       case 'listConversations':
         return { ok: true, data: await listConversations(req.accountId) }
+      case 'createConversation': {
+        const result = await callHarkApi(req.accountId, {
+          path: '/conversations',
+          method: 'POST',
+          body: harkCreateProjectBody(req.title, req.timezone ?? timezoneName())
+        })
+        const conversationId = conversationIdFromPayload(result, false)
+        if (!conversationId) throw new Error('Hark returned no project ID')
+        return { ok: true, data: { conversationId } }
+      }
+      case 'browserPreview': {
+        const conversationId = req.conversationId ?? conversationIdFromPayload(await getMainConversation(req.accountId, undefined, signal))
+        if (!conversationId) return { ok: true, data: null }
+        const snapshot = await fetchConversationSnapshotSummary(req.accountId, conversationId, signal)
+        return { ok: true, data: currentHarkBrowser(snapshot.panels) }
+      }
+      case 'conversationSnapshot':
       case 'mainConversation': {
-        const data = await getMainConversation(req.accountId, req.timezone ?? timezoneName())
-        const convId = conversationIdFromPayload(data)
-        const snap = convId ? await fetchConversationSnapshotSummary(req.accountId, convId) : null
+        if (req.op === 'conversationSnapshot' && !harkProjectId(req.conversationId)) {
+          return { ok: false, status: 400, message: 'conversationId required' }
+        }
+        const data = req.op === 'mainConversation'
+          ? await getMainConversation(req.accountId, req.timezone ?? timezoneName(), signal) : null
+        const convId = req.op === 'conversationSnapshot' ? req.conversationId : conversationIdFromPayload(data)
+        const snap = convId ? await fetchConversationSnapshotSummary(req.accountId, convId, signal) : null
         const rawMessages = snap && snap.messages.length > 0 ? snap.messages : extractMessages(data)
-        const messages = rawMessages.map((m) => ({
-          ...m,
-          media: !/^user$/i.test(m.role) ? mapHarkMedia(m) : undefined,
-          richWidgets: !/^user$/i.test(m.role) ? mapHarkRichWidgets(m) : undefined
-        }))
+        const messages = historyView(rawMessages)
         return {
           ok: true,
           data: {
@@ -160,7 +265,7 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
       case 'conversationStatus':
         return { ok: true, data: await getConversationStatuses(req.accountId) }
       case 'sendMessage': {
-        if (typeof req.conversationId !== 'string' || !req.conversationId) {
+        if (!harkProjectId(req.conversationId)) {
           return { ok: false, status: 400, message: 'conversationId required' }
         }
         const hasAttachments = Array.isArray(req.attachments) && req.attachments.length > 0
@@ -193,16 +298,16 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
         }
       }
       case 'pollReply': {
-        if (typeof req.conversationId !== 'string' || !req.conversationId) {
+        if (!harkProjectId(req.conversationId)) {
           return { ok: false, status: 400, message: 'conversationId required' }
         }
-        const afterIds = new Set(req.afterMessageIds ?? [])
+        const afterIds = new Set(Array.isArray(req.afterMessageIds) ? req.afterMessageIds : [])
         const watched = await watchHarkConversationSync(req.accountId, req.conversationId, {
-          responseMessageId: req.responseMessageId,
+          responseMessageId: req.responseMessageId === undefined ? undefined : String(req.responseMessageId),
           afterMessageIds: afterIds,
           timeoutMs: req.timeoutMs ?? 90_000,
-          onUpdate: (msg, syncState) => {
-            const done = isHarkReplyDone(msg)
+          signal,
+          onUpdate: (msg, syncState, done) => {
             const text = msg.content.trim()
             const tools = mapHarkTools(msg)
             const media = mapHarkMedia(msg)
@@ -218,6 +323,7 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
               broadcast({
                 type: 'activity',
                 accountId: req.accountId,
+                sessionId: req.conversationId,
                 activityCode: 'thinking',
                 activityText: activePhrase.slice(0, 120),
                 busy: true
@@ -228,6 +334,7 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
             broadcast({
               type: 'stream',
               accountId: req.accountId,
+              sessionId: req.conversationId,
               conversationId: req.botId,
               messageId: `hark_${msg.id}`,
               text,
@@ -239,69 +346,20 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
           }
         })
 
-        // Always clear activity when pollReply finishes
-        broadcast({
-          type: 'activity',
-          accountId: req.accountId,
-          activityCode: 'idle',
-          busy: false
-        })
-
         const finalReply = watched.reply
-        if (
-          finalReply &&
-          (finalReply.content.trim() ||
-            finalReply.toolCalls?.length ||
-            finalReply.actions?.length ||
-            finalReply.artifacts?.length)
-        ) {
-          const msgId = `hark_${finalReply.id}`
-          const tools = mapHarkTools(finalReply)
-          const media = mapHarkMedia(finalReply)
-          const richWidgets = mapHarkRichWidgets(finalReply)
-          broadcast({
-            type: 'stream',
-            accountId: req.accountId,
-            conversationId: req.botId,
-            messageId: msgId,
-            text: finalReply.content.trim(),
-            done: true,
-            ...(tools ? { tools } : {}),
-            ...(media ? { media } : {}),
-            ...(richWidgets ? { richWidgets } : {})
-          })
-          return {
-            ok: true,
-            data: {
-              conversationId: req.conversationId,
-              messages: watched.messages,
-              reply: {
-                ...finalReply,
-                id: msgId,
-                tools,
-                media,
-                richWidgets
-              }
-            }
-          }
-        }
-        if (req.botId) {
-          broadcast({
-            type: 'stream',
-            accountId: req.accountId,
-            conversationId: req.botId,
-            messageId: req.responseMessageId ? `hark_${req.responseMessageId}` : 'hark_timeout',
-            text: '',
-            done: true
-          })
-        }
         return {
           ok: true,
           data: {
             conversationId: req.conversationId,
-            messages: watched.messages,
-            reply: null,
-            timedOut: true
+            outcome: watched.outcome,
+            error: watched.error,
+            reply: finalReply && {
+              ...finalReply,
+              id: `hark_${finalReply.id}`,
+              tools: mapHarkTools(finalReply),
+              media: mapHarkMedia(finalReply),
+              richWidgets: mapHarkRichWidgets(finalReply)
+            }
           }
         }
       }
@@ -309,7 +367,9 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
         const downloaded = await downloadHarkArtifact(req.accountId, {
           url: req.url,
           fileId: req.fileId,
-          name: req.name
+          name: req.name,
+          preview: req.preview,
+          signal
         })
         return { ok: true, data: downloaded }
       }
@@ -317,11 +377,15 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
         if (typeof req.path !== 'string' || !req.path.trim()) {
           return { ok: false, status: 400, message: 'path required' }
         }
-        if (/pause-agent|stop-tool/i.test(req.path)) {
-          cancelHarkWatch(req.accountId)
+        if (/^\/?messages\/pause-agent$/i.test(req.path)) {
+          const requested = (req.body as { conversationId?: string } | undefined)?.conversationId
+          const sessionId = harkProjectId(requested)
+          if (requested !== undefined && !sessionId) return { ok: false, status: 400, message: 'Invalid conversationId' }
+          cancelHarkWatch(req.accountId, sessionId)
           broadcast({
             type: 'activity',
             accountId: req.accountId,
+            sessionId,
             activityCode: 'idle',
             busy: false
           })
@@ -338,6 +402,9 @@ async function runHarkRpc(req: HarkRpcRequest): Promise<HarkRpcResponse> {
         return { ok: false, status: 400, message: `Unknown op` }
     }
   } catch (error) {
+    if (error instanceof HarkRequestTimeout && error.method === 'POST' && error.pathname === '/api/messages/send') {
+      return { ok: false, status: 0, code: 'send-timeout', message: error.message }
+    }
     if (error instanceof HarkApiError) {
       return {
         ok: false,
@@ -362,6 +429,7 @@ export function registerHarkIpc(): void {
 
   onHarkLoginEvent((event) => {
     if (event.signedIn) {
+      reloadAccountWebViews(event.accountId, harkWebViewUrlAfterSignIn)
       broadcast({
         type: 'login',
         accountId: event.accountId,
@@ -412,42 +480,69 @@ export function registerHarkIpc(): void {
     const req = request as HarkImportCredentialsRequest
     const targetId = typeof req.accountId === 'string' && req.accountId.trim() ? req.accountId.trim() : ''
     if (!targetId) throw new TypeError('accountId required')
-    const imported = await importHarkCredentials(targetId, req.rawInput ?? '')
-    if (!imported) {
-      return { accountId: targetId, signedIn: false }
-    }
-    const st = await statusFor(targetId)
-    if (st.signedIn) {
-      broadcast({
-        type: 'login',
-        accountId: targetId,
-        signedIn: true as const,
-        handle: st.handle,
-        displayName: st.displayName
+    const hasProxy = loadAccountProxyUrl(targetId).then(Boolean).catch(() => true)
+    return withHarkCredentials(targetId, async () => {
+      const imported = await importHarkCredentials(targetId, req.rawInput ?? '', async () => {
+        const probe = await probeHarkSession(targetId, { reportConnectionErrors: true })
+        return 'signedIn' in probe ? null : probe.session
       })
-    }
-    return st
+      if (!imported) return { accountId: targetId, signedIn: false, hasProxy: await hasProxy }
+      await completeHarkCredentialImport(targetId, imported)
+      return { accountId: targetId, signedIn: true, ...extractHandle(imported), hasProxy: await hasProxy }
+    })
   })
 
   ipcMain.handle(HARK_CHANNELS.clearAuth, async (_event, accountId: unknown) => {
     if (typeof accountId !== 'string' || !accountId.trim()) throw new TypeError('Invalid accountId')
-    await clearHarkAccount(accountId.trim())
-    broadcast({
-      type: 'login',
-      accountId: accountId.trim(),
-      signedIn: false as const
+    const id = accountId.trim()
+    for (const request of activeRequests.values()) if (request.accountId === id) request.controller.abort()
+    void cancelHarkLogin(id, { clearIfEmpty: false })
+    await withHarkCredentials(id, async () => {
+      void cancelHarkLogin(id, { clearIfEmpty: false })
+      await clearHarkAccount(id)
+      broadcast({ type: 'login', accountId: id, signedIn: false as const })
     })
-    return { accountId: accountId.trim(), signedIn: false }
+    return { accountId: id, signedIn: false }
   })
 
-  ipcMain.handle(HARK_CHANNELS.rpc, async (_event, request: unknown) => {
+  ipcMain.handle(HARK_CHANNELS.rpc, async (event, request: unknown) => {
     if (typeof request !== 'object' || request === null) {
       return { ok: false as const, status: 0, message: 'Invalid hark rpc request' }
     }
-    const req = request as HarkRpcRequest
+    const req = request as HarkRequest
     if (typeof req.accountId !== 'string' || typeof req.op !== 'string') {
       return { ok: false as const, status: 0, message: 'accountId and op required' }
     }
-    return runHarkRpc(req)
+    if (req.op === 'observeProject') {
+      if (!harkProjectId(req.conversationId)) return { ok: false, status: 400, message: 'conversationId required' }
+      observeProject(event, req)
+      return { ok: true, data: null }
+    }
+    if (req.op === 'leaveProject') {
+      const active = visibleProjects.get(event.sender.id)
+      if (active?.accountId === req.accountId && active.subscription === req.subscription) active.stop()
+      return { ok: true, data: null }
+    }
+    const requestId = typeof req.requestId === 'string' && req.requestId
+    const key = requestId ? JSON.stringify([event.sender.id, req.accountId, requestId]) : undefined
+    if (req.op === 'cancelRequest') {
+      if (key) activeRequests.get(key)?.controller.abort()
+      return { ok: true, data: null }
+    }
+    if (!key || !['pollReply', 'browserPreview', 'downloadArtifact', 'conversationSnapshot', 'mainConversation'].includes(req.op)) return runHarkRpc(req)
+    if (activeRequests.has(key)) return { ok: false, status: 409, message: 'Hark request already active' }
+
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    activeRequests.set(key, { accountId: req.accountId, controller })
+    event.sender.once('destroyed', abort)
+    event.sender.once('did-navigate', abort)
+    try {
+      return await runHarkRpc(req, controller.signal)
+    } finally {
+      activeRequests.delete(key)
+      event.sender.off('destroyed', abort)
+      event.sender.off('did-navigate', abort)
+    }
   })
 }

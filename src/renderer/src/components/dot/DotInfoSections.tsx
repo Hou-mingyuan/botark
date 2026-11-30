@@ -1,22 +1,26 @@
-import { useCallback, useEffect, useState } from 'react'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Download, Eye, FileText, KeyRound, Lock, LogIn, Pause, Play, Plus, Sparkles, Target, Trash2 } from 'lucide-react'
+import { asObj, str } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
+import { SwitchPill } from '@/components/ui/Controls'
 import { TextInput } from '@/components/ui/Field'
+import { Select } from '@/components/ui/Select'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { NativeDocumentDialog, type NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
 import { getBridge } from '@/lib/bridge'
+import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { loadDotMemoryDraft, saveDotMemoryDraft } from '@/lib/vaultClient'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 import type { ChatMessage } from '@/types'
 
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
-}
-
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : v == null ? '' : String(v)
+function useDotConnected(accountId: string): boolean {
+  return useBotStore((s) => {
+    const status = s.accounts[accountId]?.status
+    return status === 'online' || status === 'busy' || status === 'attention'
+  })
 }
 
 /**
@@ -29,7 +33,8 @@ export function DotCredentialsAndQuotaSection({
   accountId: string
   botId: string
 }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useDotConnected(accountId)
   const connectAccount = useBotStore((s) => s.connectAccount)
   const renameAccount = useBotStore((s) => s.renameAccount)
   const openDotLogin = useBotStore((s) => s.openDotLogin)
@@ -62,18 +67,24 @@ export function DotCredentialsAndQuotaSection({
   const [busy, setBusy] = useState(false)
   const [hint, setHint] = useState<string>()
   const [error, setError] = useState<string>()
+  const credentialsRefresh = useRef(0)
+  useLayoutEffect(() => () => { credentialsRefresh.current++ }, [accountId, connected])
 
   const refresh = useCallback(async () => {
     const dot = getBridge()?.dot
     if (!dot) return
+    const request = ++credentialsRefresh.current
     setLoading(true)
     setError(undefined)
     try {
       const st = await dot.authStatus(accountId)
+      if (request !== credentialsRefresh.current) return
       setAuthInfo(st)
+      if (!st.signedIn) setRateLimits(null)
       if (st.signedIn) {
-        const rlRes = await dot.rpc({ accountId, op: 'rateLimits' })
-        if (rlRes.ok && rlRes.data && typeof rlRes.data === 'object') {
+        const rlRes = await dot.rpc({ accountId, op: 'rateLimits' }).catch(() => null)
+        if (request !== credentialsRefresh.current) return
+        if (rlRes && rlRes.ok && rlRes.data && typeof rlRes.data === 'object') {
           const root = asObj(rlRes.data) || {}
           const rl = asObj(root['rateLimits']) || root
           const primary = asObj(rl['primary'])
@@ -92,15 +103,15 @@ export function DotCredentialsAndQuotaSection({
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (request === credentialsRefresh.current) setError(cleanSidebarError(err))
     } finally {
-      setLoading(false)
+      if (request === credentialsRefresh.current) setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
     void refresh()
-  }, [refresh, status])
+  }, [refresh, connected])
 
   const handleImportRaw = async () => {
     const dot = getBridge()?.dot
@@ -136,7 +147,7 @@ export function DotCredentialsAndQuotaSection({
       setShowTokenBox(false)
       await connectAccount(accountId)
       if (priorSnapshot && dot.rpc) {
-        setHint(`已导入凭据 ${st.handle ?? ''}，正在自动迁移原 Dot 记忆…`)
+        setHint(desktopCopy("已导入凭据 {0}，正在自动迁移原 Dot 记忆…", "Imported credentials for {0}. Migrating memories…", [(st.handle ?? '')]))
         await dot
           .rpc({
             accountId,
@@ -146,9 +157,9 @@ export function DotCredentialsAndQuotaSection({
             botId
           })
           .catch(() => null)
-        setHint(`已导入 Dot 凭据 ${st.handle ?? ''} 并完成记忆迁移`)
+        setHint(desktopCopy("已导入 Dot 凭据 {0} 并完成记忆迁移", "Imported Dot Credentials {0} and completed memory migration", [(st.handle ?? '')]))
       } else {
-        setHint(`已导入 Dot 凭据：${st.handle ?? accountId}`)
+        setHint(desktopCopy("已导入 Dot 凭据：{0}", "Imported Dot credentials: {0}", [(st.handle ?? accountId)]))
       }
       await refresh()
     } catch (err) {
@@ -160,18 +171,18 @@ export function DotCredentialsAndQuotaSection({
 
   return (
     <Section
-      title="账号与配额"
+      title={desktopCopy("账号与配额", "Accounts and quotas")}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2.5 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-status-online-ink">{hint}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
+        {hint && <p className="text-status-online-ink">{desktopNotice(hint)}</p>}
 
         <div className="flex items-center justify-between gap-2">
           <span className="truncate text-[13px] font-medium text-ink">
             {authInfo?.signedIn
               ? `${authInfo.handle || authInfo.displayName || 'Dot'}`
-              : '未登录'}
+              : desktopCopy("未登录", "Not signed in")}
           </span>
           {authInfo?.planType && (
             <span className="rounded-full bg-accent-600/12 px-2 py-0.5 text-[10.5px] font-medium uppercase text-accent-600">
@@ -185,7 +196,7 @@ export function DotCredentialsAndQuotaSection({
             {typeof rateLimits.primaryUsedPct === 'number' && (
               <div>
                 <div className="flex justify-between text-[11.5px]">
-                  <span className="text-ink-secondary">5 小时额度</span>
+                  <span className="text-ink-secondary">{desktopCopy("5 小时额度", "Five-hour quota")}</span>
                   <span className="tabular-nums text-ink">{rateLimits.primaryUsedPct}%</span>
                 </div>
                 <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-hover">
@@ -199,7 +210,7 @@ export function DotCredentialsAndQuotaSection({
             {typeof rateLimits.secondaryUsedPct === 'number' && (
               <div>
                 <div className="flex justify-between text-[11.5px]">
-                  <span className="text-ink-secondary">周度额度</span>
+                  <span className="text-ink-secondary">{desktopCopy("周度额度", "Weekly quota")}</span>
                   <span className="tabular-nums text-ink">{rateLimits.secondaryUsedPct}%</span>
                 </div>
                 <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-hover">
@@ -220,16 +231,14 @@ export function DotCredentialsAndQuotaSection({
             disabled={busy}
             onClick={() => void openDotLogin(accountId)}
           >
-            <LogIn className="size-3.5" /> 网页登录
-          </Button>
+            <LogIn className="size-3.5" />{desktopCopy(" 网页登录", " Sign in on the web")}</Button>
           <Button
             size="sm"
             variant="secondary"
             disabled={busy}
             onClick={() => setShowTokenBox((v) => !v)}
           >
-            <KeyRound className="size-3.5" /> 导入凭据
-          </Button>
+            <KeyRound className="size-3.5" />{desktopCopy(" 导入凭据", " Import credentials")}</Button>
         </div>
 
         {showTokenBox && (
@@ -237,27 +246,22 @@ export function DotCredentialsAndQuotaSection({
             <textarea
               value={rawTokenInput}
               onChange={(e) => setRawTokenInput(e.target.value)}
-              placeholder="粘贴 access_token、refresh_token 或 auth.json…"
+              placeholder={desktopCopy("粘贴 access_token、refresh_token 或 auth.json…", "Paste access_token, refresh_token or auth.json…")}
               rows={3}
               className="w-full rounded-lg border border-line bg-transparent p-2 font-mono text-[11px] text-ink outline-none"
             />
             <TextInput
               value={refreshTokenInput}
               onChange={(e) => setRefreshTokenInput(e.target.value)}
-              placeholder="可选：refresh_token (rt_...)"
+              placeholder={desktopCopy("可选：refresh_token (rt_...)", "Optional: refresh_token (rt_...)")}
               aria-label="Refresh Token"
               className="h-7 font-mono text-[11px]"
             />
             {authInfo?.signedIn && (
-              <label className="flex cursor-pointer items-center gap-1.5 py-0.5 text-[11px] text-ink-secondary">
-                <input
-                  type="checkbox"
-                  checked={autoMigrateMemory}
-                  onChange={(e) => setAutoMigrateMemory(e.target.checked)}
-                  className="size-3 accent-accent-600"
-                />
-                自动迁移当前记忆
-              </label>
+              <div className="flex items-center justify-between gap-2 py-0.5 text-[11.5px] text-ink-secondary">
+                <span>{desktopCopy("自动迁移当前记忆", "Automatically transfer current memory")}</span>
+                <SwitchPill checked={autoMigrateMemory} onCheckedChange={setAutoMigrateMemory} />
+              </div>
             )}
             <Button
               size="sm"
@@ -265,7 +269,7 @@ export function DotCredentialsAndQuotaSection({
               disabled={busy || (!rawTokenInput.trim() && !refreshTokenInput.trim())}
               onClick={() => void handleImportRaw()}
             >
-              {busy ? '连接中…' : '保存并连接'}
+              {busy ? desktopCopy("连接中…", "Connecting…") : desktopCopy("保存并连接", "Save & Connect")}
             </Button>
           </div>
         )}
@@ -284,7 +288,8 @@ export function DotOrbitProfilesSection({
   accountId: string
   botId: string
 }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useDotConnected(accountId)
   const [dots, setDots] = useState<
     Array<{
       id: string
@@ -302,46 +307,69 @@ export function DotOrbitProfilesSection({
   const [busy, setBusy] = useState(false)
   const [hint, setHint] = useState<string>()
   const [error, setError] = useState<string>()
+  const requestGeneration = useRef(0)
+  const selecting = useRef<number | null>(null)
+  useLayoutEffect(() => () => {
+    requestGeneration.current++
+    selecting.current = null
+  }, [accountId, botId, connected])
 
   const refresh = useCallback(async () => {
     const dotBridge = getBridge()?.dot
-    if (!dotBridge?.rpc) return
+    if (!dotBridge?.rpc || selecting.current !== null) return
+    const generation = ++requestGeneration.current
     setLoading(true)
     setError(undefined)
     try {
       const st = await dotBridge.authStatus(accountId)
-      if (!st.signedIn) return
+      if (!st.signedIn || generation !== requestGeneration.current) return
 
       const res = await dotBridge.rpc({ accountId, op: 'listDots', ensureDefault: false })
+      if (generation !== requestGeneration.current) return
       if (res.ok && res.data && typeof res.data === 'object') {
         const d = res.data as {
           items?: typeof dots
           activeDot?: (typeof dots)[number]
         }
         if (Array.isArray(d.items)) setDots(d.items)
-        if (d.activeDot?.id) setActiveDotId(d.activeDot.id)
+        setActiveDotId(d.activeDot?.id ?? '')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (generation === requestGeneration.current) setError(cleanSidebarError(err))
     } finally {
-      setLoading(false)
+      if (generation === requestGeneration.current) setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+    else {
+      setDots([])
+      setActiveDotId('')
+      setLoading(false)
+    }
+    setBusy(false)
+  }, [refresh, connected, botId])
 
   const selectDotProfile = async (dotId: string) => {
     const dotBridge = getBridge()?.dot
     if (!dotBridge?.rpc) return
+    const generation = ++requestGeneration.current
+    selecting.current = generation
     setBusy(true)
+    setLoading(false)
     setError(undefined)
     try {
       const res = await dotBridge.rpc({ accountId, op: 'selectDot', dotId, botId })
-      if (res.ok && res.data && typeof res.data === 'object') {
+      if (generation !== requestGeneration.current) return
+      if (!res.ok) {
+        setError(res.message)
+        return
+      }
+      if (res.data && typeof res.data === 'object') {
         const d = res.data as {
           dot?: { id: string; displayName: string; messagingRoomId: string }
+          roomId?: string
           messages?: Array<{
             id: string
             role: 'user' | 'bot'
@@ -350,7 +378,8 @@ export function DotOrbitProfilesSection({
             media?: ChatMessage['media']
           }>
         }
-        if (d.dot?.id) setActiveDotId(d.dot.id)
+        if (d.dot?.id !== dotId || !d.roomId || d.roomId !== d.dot.messagingRoomId) return
+        setActiveDotId(dotId)
         if (Array.isArray(d.messages)) {
           const hydrated: ChatMessage[] = d.messages
             .filter((m) => (m.text && m.text.trim()) || (m.media && m.media.length > 0))
@@ -367,16 +396,28 @@ export function DotOrbitProfilesSection({
                 ...(m.media && m.media.length > 0 ? { media: m.media } : {})
               }
             })
-          useBotStore.setState((s) => ({
-            messages: { ...s.messages, [botId]: hydrated }
-          }))
+          useBotStore.setState((s) => {
+            const bot = s.bots.find((b) => b.id === botId)
+            if (bot?.activeAccountId !== accountId) return s
+            const byId = new Map(hydrated.map((m) => [m.id, m]))
+            if (bot.activeSessionId === d.roomId) {
+              for (const m of s.messages[botId] ?? []) byId.set(m.id, m)
+            }
+            return {
+              bots: s.bots.map((b) => b === bot ? { ...b, activeSessionId: d.roomId } : b),
+              messages: { ...s.messages, [botId]: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt) }
+            }
+          })
         }
-        setHint(`已切换到 ${d.dot?.displayName || dotId}`)
+        setHint(desktopCopy("已切换到 {0}", "Switched to {0}", [(d.dot?.displayName || dotId)]))
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (generation === requestGeneration.current) setError(cleanSidebarError(err))
     } finally {
-      setBusy(false)
+      if (selecting.current === generation) {
+        selecting.current = null
+        setBusy(false)
+      }
     }
   }
 
@@ -393,7 +434,8 @@ export function DotOrbitProfilesSection({
       })
       if (res.ok) {
         setNewDotName('')
-        setHint('已创建新的 Dot 实例')
+        const created = res.data as { id?: string }
+        if (created?.id) await selectDotProfile(created.id)
         await refresh()
       } else {
         setError(res.message)
@@ -424,7 +466,23 @@ export function DotOrbitProfilesSection({
     if (!dotBridge?.rpc) return
     setBusy(true)
     try {
-      await dotBridge.rpc({ accountId, op: 'deleteDot', dotId })
+      const result = await dotBridge.rpc({ accountId, op: 'deleteDot', dotId })
+      if (!result.ok) { setError(result.message); return }
+      if (dotId === activeDotId) {
+        const profiles = await dotBridge.rpc({ accountId, op: 'listDots', ensureDefault: false })
+        const next = profiles.ok ? (profiles.data as { activeDot?: { id: string } }).activeDot : undefined
+        if (next) await selectDotProfile(next.id)
+        else {
+          useBotStore.setState((s) => {
+            const bot = s.bots.find((b) => b.id === botId && b.activeAccountId === accountId)
+            if (!bot) return s
+            return {
+              bots: s.bots.map((b) => b === bot ? { ...b, activeSessionId: undefined } : b),
+              messages: { ...s.messages, [botId]: [] }
+            }
+          })
+        }
+      }
       await refresh()
     } finally {
       setBusy(false)
@@ -433,16 +491,16 @@ export function DotOrbitProfilesSection({
 
   return (
     <Section
-      title="Dot 实例"
+      title={desktopCopy("Dot 实例", "Dot instance")}
       count={dots.length > 1 ? dots.length : undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-ink-secondary">{hint}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
+        {hint && <p className="text-ink-secondary">{desktopNotice(hint)}</p>}
 
         {dots.length === 0 ? (
-          <EmptyLine>暂无实例，发送消息自动初始化</EmptyLine>
+          <EmptyLine>{desktopCopy("暂无实例，发送消息自动初始化", "No instances yet. Send a message to create one.")}</EmptyLine>
         ) : (
           <ul className="flex flex-col gap-1">
             {dots.map((d) => {
@@ -470,9 +528,7 @@ export function DotOrbitProfilesSection({
                     />
                     <span className="truncate font-medium text-ink">{d.displayName}</span>
                     {d.isPaused && (
-                      <span className="rounded bg-hover px-1.5 py-0.5 text-[10px] text-ink-muted">
-                        已暂停
-                      </span>
+                      <span className="rounded bg-hover px-1.5 py-0.5 text-[10px] text-ink-muted">{desktopCopy("已暂停", "Paused")}</span>
                     )}
                   </button>
                   <div className="flex items-center gap-0.5">
@@ -481,7 +537,7 @@ export function DotOrbitProfilesSection({
                       variant="ghost"
                       disabled={busy}
                       onClick={() => void handlePauseResume(d.id, d.isPaused)}
-                      title={d.isPaused ? '恢复运行' : '暂停'}
+                      title={d.isPaused ? desktopCopy("恢复运行", "Resume") : desktopCopy("暂停", "Pause")}
                     >
                       {d.isPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
                     </Button>
@@ -507,13 +563,12 @@ export function DotOrbitProfilesSection({
           <TextInput
             value={newDotName}
             onChange={(e) => setNewDotName(e.target.value)}
-            placeholder="新实例名称…"
+            placeholder={desktopCopy("新实例名称…", "New instance name…")}
             aria-label="New Dot name"
             className="h-7 flex-1 text-[12px]"
           />
           <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleCreateDot()}>
-            <Plus className="size-3.5" /> 新建
-          </Button>
+            <Plus className="size-3.5" />{desktopCopy(" 新建", " New")}</Button>
         </div>
       </div>
     </Section>
@@ -525,9 +580,13 @@ export function DotOrbitProfilesSection({
  *    Cross-Account Memory Snapshot & Migration (`exportMemory` / `importMemory`), & Threads (`/backend-api/tbo/{id}/threads`)
  */
 export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useDotConnected(accountId)
+  const roomId = useBotStore((s) => s.bots.find((b) => b.activeAccountId === accountId)?.activeSessionId)
   const bots = useBotStore((s) => s.bots)
-  const [goal, setGoal] = useState('')
+  const [savedGoal, setSavedGoal] = useState('')
+  const [goalDraft, setGoalDraft] = useState<string>()
+  const goal = goalDraft ?? savedGoal
   const [threads, setThreads] = useState<Array<{ id: string; title: string; updatedAt?: string }>>([])
   const [memorySnapshot, setMemorySnapshot] = useState('')
   const [vaultSealed, setVaultSealed] = useState(false)
@@ -536,6 +595,19 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
   const [busy, setBusy] = useState(false)
   const [hint, setHint] = useState<string>()
   const [error, setError] = useState<string>()
+  const goalRequest = useRef(0)
+  const goalTarget = useRef<symbol | undefined>(undefined)
+  useLayoutEffect(() => {
+    goalTarget.current = Symbol()
+    setSavedGoal('')
+    setGoalDraft(undefined)
+    setThreads([])
+    setBusy(false)
+    return () => {
+      goalTarget.current = undefined
+      goalRequest.current++
+    }
+  }, [accountId, roomId, connected])
 
   const otherDotBots = bots.filter(
     (b) => b.platformId === 'dot' && b.activeAccountId && b.activeAccountId !== accountId
@@ -565,15 +637,17 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
   const refresh = useCallback(async () => {
     const dotBridge = getBridge()?.dot
     if (!dotBridge?.rpc) return
+    const request = ++goalRequest.current
     setLoading(true)
     try {
       const [gRes, tRes] = await Promise.all([
         dotBridge.rpc({ accountId, op: 'getGoal' }).catch(() => null),
         dotBridge.rpc({ accountId, op: 'listThreads' }).catch(() => null)
       ])
+      if (request !== goalRequest.current) return
       if (gRes && gRes.ok && gRes.data && typeof gRes.data === 'object') {
         const go = asObj(gRes.data)
-        setGoal(str(go?.['goal'] ?? ''))
+        setSavedGoal(str(go?.['goal'] ?? ''))
       }
       if (tRes && tRes.ok && tRes.data && typeof tRes.data === 'object') {
         const to = asObj(tRes.data)
@@ -590,28 +664,37 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
         )
       }
     } finally {
-      setLoading(false)
+      if (request === goalRequest.current) setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+    else setLoading(false)
+  }, [refresh, connected, roomId])
 
   const saveGoal = async () => {
     const dotBridge = getBridge()?.dot
     if (!dotBridge?.rpc) return
+    const target = goalTarget.current
+    const value = goal.trim()
     setBusy(true)
+    setError(undefined)
     try {
-      if (goal.trim()) {
-        await dotBridge.rpc({ accountId, op: 'setGoal', goal: goal.trim() })
-        setHint('已保存长期目标')
-      } else {
-        await dotBridge.rpc({ accountId, op: 'clearGoal' })
-        setHint('已清除目标')
-      }
+      const result = value
+        ? await dotBridge.rpc({ accountId, op: 'setGoal', goal: value })
+        : await dotBridge.rpc({ accountId, op: 'clearGoal' })
+      if (target !== goalTarget.current) return
+      if (!result.ok) { setError(result.message); return }
+      goalRequest.current++
+      setLoading(false)
+      setSavedGoal(value)
+      setGoalDraft((draft) => draft === goalDraft ? undefined : draft)
+      setHint(value ? desktopCopy("已保存长期目标", "Saved long-term goals") : desktopCopy("已清除目标", "Cleared goals"))
+    } catch (err) {
+      if (target === goalTarget.current) setError(cleanSidebarError(err))
     } finally {
-      setBusy(false)
+      if (target === goalTarget.current) setBusy(false)
     }
   }
 
@@ -620,7 +703,7 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
     if (!dotBridge?.rpc) return
     setBusy(true)
     setError(undefined)
-    setHint(mode === 'deep' ? '正在深度整理记忆快照…' : '正在提取记忆快照…')
+    setHint(mode === 'deep' ? desktopCopy("正在深度整理记忆快照…", "Organizing the memory snapshot…") : desktopCopy("正在提取记忆快照…", "Extracting a memory snapshot…"))
     try {
       const res = await dotBridge.rpc({ accountId, op: 'exportMemory', mode })
       if (res.ok && res.data && typeof res.data === 'object') {
@@ -632,7 +715,7 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
         }
         if (d.markdown) {
           updateSnapshotText(d.markdown)
-          setHint(`已提取记忆快照（${d.globalMemoriesCount ?? 0} 条记忆）`)
+          setHint(desktopCopy("已提取记忆快照（{0} 条记忆）", "Extracted a snapshot with {0} memories.", [(d.globalMemoriesCount ?? 0)]))
         }
       } else if (!res.ok) {
         setError(res.message)
@@ -649,7 +732,7 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
     if (!dotBridge?.rpc || !memorySnapshot.trim()) return
     setBusy(true)
     setError(undefined)
-    setHint('正在注入记忆快照…')
+    setHint(desktopCopy("正在注入记忆快照…", "Applying the memory snapshot…"))
     try {
       const res = await dotBridge.rpc({
         accountId: destAccountId,
@@ -659,7 +742,7 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
         botId: destBotId
       })
       if (res.ok) {
-        setHint('记忆迁移完成')
+        setHint(desktopCopy("记忆迁移完成", "Memory migration complete."))
       } else {
         setError(res.message)
       }
@@ -674,24 +757,23 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title="长期目标与记忆"
+      title={desktopCopy("长期目标与记忆", "Long-term goals and memory")}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2.5 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
-        {hint && <p className="text-status-online-ink">{hint}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
+        {hint && <p className="text-status-online-ink">{desktopNotice(hint)}</p>}
 
         <div className="flex gap-1.5">
           <TextInput
             value={goal}
-            onChange={(e) => setGoal(e.target.value)}
-            placeholder="设置长期目标…"
+            onChange={(e) => setGoalDraft(e.target.value)}
+            placeholder={desktopCopy("设置长期目标…", "Set long-term goals…")}
             aria-label="Dot goal"
             className="h-7 flex-1 text-[12px]"
           />
           <Button size="sm" variant="secondary" disabled={busy} onClick={() => void saveGoal()}>
-            <Target className="size-3.5" /> 保存
-          </Button>
+            <Target className="size-3.5" />{desktopCopy(" 保存", " Save")}</Button>
         </div>
 
         <div className="flex flex-col gap-1.5 border-t border-line pt-2">
@@ -701,56 +783,50 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
               variant="secondary"
               disabled={busy}
               onClick={() => void handleExportMemory('fast')}
-            >
-              提取记忆
-            </Button>
+            >{desktopCopy("提取记忆", "Extract memories")}</Button>
             <Button
               size="sm"
               variant="ghost"
               disabled={busy}
               onClick={() => void handleExportMemory('deep')}
             >
-              <Sparkles className="size-3.5" /> 深度整理
-            </Button>
+              <Sparkles className="size-3.5" />{desktopCopy(" 深度整理", " Organize memory")}</Button>
             {memorySnapshot.trim() && (
               <Button
                 size="sm"
                 variant="primary"
                 disabled={busy}
                 onClick={() => void handleImportMemoryTo(accountId, currentBot?.id)}
-              >
-                注入当前账号
-              </Button>
+              >{desktopCopy("注入当前账号", "Apply to this account")}</Button>
             )}
           </div>
 
           <textarea
             value={memorySnapshot}
             onChange={(e) => updateSnapshotText(e.target.value)}
-            placeholder="提取后可在此编辑记忆快照，或一键迁移至新账号…"
+            placeholder={desktopCopy("提取后可在此编辑记忆快照，或一键迁移至新账号…", "Edit the memory snapshot here or transfer it to a new account.")}
             rows={memorySnapshot.trim() ? 5 : 2}
             className="w-full rounded-lg border border-line bg-transparent p-2 font-mono text-[11px] leading-[15px] text-ink outline-none"
           />
           {vaultSealed && memorySnapshot.trim() && (
             <p className="flex items-center gap-1 text-[10.5px] text-status-online-ink">
               <Lock className="size-3 shrink-0" aria-hidden />
-              <span>记忆草稿已由系统钥匙串加密保存（0600 保险箱，无明文缓存）</span>
+              <span>{desktopCopy("记忆草稿已由系统钥匙串加密保存（0600 保险箱，无明文缓存）", "The memory draft is encrypted in the local vault with owner-only permissions.")}</span>
             </p>
           )}
 
           {otherDotBots.length > 0 && memorySnapshot.trim() && (
             <div className="flex items-center gap-1.5">
-              <select
+              <Select
+                size="xs"
                 value={targetBotId || otherDotBots[0]?.id || ''}
-                onChange={(e) => setTargetBotId(e.target.value)}
-                className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-main px-2 text-[11.5px] text-ink outline-none"
-              >
-                {otherDotBots.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    迁移至：{b.name}
-                  </option>
-                ))}
-              </select>
+                onValueChange={(next) => setTargetBotId(next)}
+                className="flex-1"
+                options={otherDotBots.map((b) => ({
+                  value: b.id,
+                  label: desktopCopy("迁移至：{0}", "Migrate to: {0}", [(b.name)])
+                }))}
+              />
               <Button
                 size="sm"
                 variant="secondary"
@@ -762,9 +838,7 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
                     void handleImportMemoryTo(dest.activeAccountId, dest.id)
                   }
                 }}
-              >
-                迁移
-              </Button>
+              >{desktopCopy("迁移", "Migrate")}</Button>
             </div>
           )}
         </div>
@@ -790,7 +864,8 @@ export function DotGoalAndThreadsSection({ accountId }: { accountId: string }) {
  * 4. Dot Library & Dynamic Pages (`/backend-api/files/library/nodes` & `/backend-api/pages`)
  */
 export function DotLibrarySection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  useDesktopLocale()
+  const connected = useDotConnected(accountId)
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
   const [nodes, setNodes] = useState<
     Array<{
@@ -820,7 +895,7 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
         name: n.title
       })
       if (!res.ok) {
-        setError(res.message || `下载失败 (${res.status})`)
+        setError(res.message || desktopCopy("下载失败 ({0})", "Download failed ({0})", [(res.status)]))
         return
       }
       const d = res.data as { dataBase64: string; mimeType: string; filename: string }
@@ -867,15 +942,15 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
         )
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+  }, [refresh, connected])
 
   const handleCreatePage = async () => {
     const dotBridge = getBridge()?.dot
@@ -897,18 +972,18 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title="页面与文件"
+      title={desktopCopy("页面与文件", "Pages and Files")}
       count={nodes.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
-        {error && <p className="text-status-error">{error}</p>}
+        {error && <p className="text-status-error">{desktopNotice(error)}</p>}
 
         <div className="flex gap-1.5">
           <TextInput
             value={newPageTitle}
             onChange={(e) => setNewPageTitle(e.target.value)}
-            placeholder="新建页面标题…"
+            placeholder={desktopCopy("新建页面标题…", "New Page Title…")}
             aria-label="New Dynamic Page title"
             className="h-7 flex-1 text-[12px]"
           />
@@ -918,8 +993,7 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
             disabled={busy || !newPageTitle.trim()}
             onClick={() => void handleCreatePage()}
           >
-            <Plus className="size-3.5" /> 新建
-          </Button>
+            <Plus className="size-3.5" />{desktopCopy(" 新建", " New")}</Button>
         </div>
 
         {nodes.length === 0 ? (
@@ -949,7 +1023,7 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
                           platformId: 'dot'
                         })
                       }
-                      title="预览文件"
+                      title={desktopCopy("预览文件", "Preview File")}
                     >
                       <Eye className="size-3.5" />
                     </Button>
@@ -958,7 +1032,7 @@ export function DotLibrarySection({ accountId }: { accountId: string }) {
                       variant="secondary"
                       disabled={downloadingId === n.id}
                       onClick={() => void handleDownloadNode(n)}
-                      title="下载文件"
+                      title={desktopCopy("下载文件", "Download File")}
                     >
                       <Download className="size-3.5" />
                     </Button>

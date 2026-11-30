@@ -1,9 +1,11 @@
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { MuseSchedule, MuseTaskRun } from '@shared/ipc'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { cleanSidebarError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -71,6 +73,7 @@ function ScheduleRow({
 }
 
 export function SchedulesSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [items, setItems] = useState<MuseSchedule[]>([])
   const [runs, setRuns] = useState<MuseTaskRun[]>([])
   const [runsFor, setRunsFor] = useState<string>()
@@ -88,14 +91,14 @@ export function SchedulesSection({ accountId }: { accountId: string }) {
     try {
       setItems(await muse.listSchedules(accountId))
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(cleanSidebarError(err))
     } finally {
       setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    void refresh()
+    if (isOnlineAccountStatus(status)) void refresh()
   }, [refresh, status])
 
   useEffect(() => {
@@ -186,13 +189,13 @@ export function SchedulesSection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title="定时任务"
+      title={desktopCopy("定时任务", "Scheduled tasks")}
       count={active.length + paused.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       {active.length === 0 && paused.length === 0 ? (
-        <EmptyLine>暂无定时任务</EmptyLine>
+        <EmptyLine>{desktopCopy("暂无定时任务", "No scheduled tasks")}</EmptyLine>
       ) : (
         <>
           {active.length > 0 && renderGroup(t('Active'), active)}

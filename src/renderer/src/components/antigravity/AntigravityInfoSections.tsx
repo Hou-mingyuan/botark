@@ -1,15 +1,11 @@
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Bot,
   Check,
   Cloud,
-  Cpu,
-  FolderGit2,
   Loader2,
   MessageSquare,
-  MessageSquarePlus,
   RefreshCw,
-  Sparkles,
   Trash2
 } from 'lucide-react'
 import type {
@@ -20,8 +16,16 @@ import type {
   AntigravityUserProfile,
   AntigravityWorkspaceInfo
 } from '../../../../main/antigravity/antigravityProtocol'
+import { getPlatform } from '@adapters/platforms'
 import { EmptyLine, Section } from '@/components/info/Section'
+import {
+  ArkComposeNewSvg,
+  ArkPromptSparkSvg,
+  ArkWorkspaceVaultSvg
+} from '@/components/ui/ArkGlyphs'
+import { PlatformGlyph } from '@/components/ui/PlatformGlyph'
 import { cn } from '@/lib/cn'
+import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { t } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
 
@@ -32,13 +36,14 @@ function agyBridge() {
 function relativeTime(ms?: number): string {
   if (!ms) return ''
   const diff = Math.max(0, Date.now() - ms)
-  if (diff < 60_000) return '刚刚'
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
-  return `${Math.floor(diff / 86_400_000)} 天前`
+  if (diff < 60_000) return desktopCopy("刚刚", "Just now")
+  if (diff < 3_600_000) return desktopCopy("{0} 分钟前", "{0} min ago", [(Math.floor(diff / 60_000))])
+  if (diff < 86_400_000) return desktopCopy("{0} 小时前", "{0} hr ago", [(Math.floor(diff / 3_600_000))])
+  return desktopCopy("{0} 天前", "{0} days ago", [(Math.floor(diff / 86_400_000))])
 }
 
 export function AntigravityAccountAndModelSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [profile, setProfile] = useState<AntigravityUserProfile | null>(null)
   const [models, setModels] = useState<AntigravityModelInfo[]>([])
   const [selectedModelEnum, setSelectedModelEnum] = useState<number | undefined>()
@@ -63,10 +68,10 @@ export function AntigravityAccountAndModelSection({ accountId }: { accountId: st
         setModels(Array.isArray(d.models) ? d.models : [])
         setSelectedModelEnum(d.selectedModelEnum)
       } else if (!profRes.ok) {
-        setError(profRes.message)
+        setError(cleanSidebarError(profRes.message) ?? null)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(cleanSidebarError(e) ?? null)
     } finally {
       setLoading(false)
     }
@@ -90,7 +95,7 @@ export function AntigravityAccountAndModelSection({ accountId }: { accountId: st
 
   return (
     <Section
-      title="Antigravity 模型与配额"
+      title={desktopCopy("Antigravity 模型与配额", "Antigravity Model & Quota")}
       action={
         <button
           type="button"
@@ -117,12 +122,12 @@ export function AntigravityAccountAndModelSection({ accountId }: { accountId: st
         </div>
       )}
 
-      {error && <p className="mb-2 text-[11.5px] text-status-error">{error}</p>}
+      {error && <p className="mb-2 text-[11.5px] text-status-error">{desktopNotice(error)}</p>}
 
       {models.length === 0 ? (
-        <EmptyLine>{loading ? '正在加载可用模型…' : '登录后自动同步 Google Antigravity 模型列表'}</EmptyLine>
+        <EmptyLine>{loading ? desktopCopy("加载可用模型…", "Loading available models…") : desktopCopy("登录后自动同步模型", "Models sync after sign-in")}</EmptyLine>
       ) : (
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {models.map((m) => {
             const active =
               selectedModelEnum !== undefined ? selectedModelEnum === m.modelEnum : m.isDefault
@@ -136,20 +141,18 @@ export function AntigravityAccountAndModelSection({ accountId }: { accountId: st
                 type="button"
                 onClick={() => void selectModel(m)}
                 className={cn(
-                  'press flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors',
+                  'press flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors',
                   active
-                    ? 'border-accent bg-accent-50/70 text-ink'
-                    : 'border-line bg-surface text-ink hover:bg-hover'
+                    ? 'bg-surface text-ink shadow-xs ring-1 ring-line/70'
+                    : 'text-ink-secondary hover:bg-hover/70 hover:text-ink'
                 )}
               >
-                <Sparkles className={cn('size-3.5 shrink-0', active ? 'text-accent-600' : 'text-ink-muted')} />
+                <ArkPromptSparkSvg className={cn('size-3.5 shrink-0', active ? 'text-ink' : 'text-ink-muted')} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[12px] font-medium">{m.displayName}</span>
                     {m.isDefault && (
-                      <span className="rounded bg-surface-muted px-1 py-0.5 text-[9.5px] text-ink-muted">
-                        默认
-                      </span>
+                      <span className="rounded bg-surface-muted px-1 py-0.5 text-[9.5px] text-ink-muted">{desktopCopy("默认", "Default")}</span>
                     )}
                   </div>
                   {pct !== undefined && (
@@ -183,6 +186,7 @@ export function AntigravityConversationsSection({
   accountId: string
   activeSessionId?: string
 }) {
+  useDesktopLocale()
   const switchAntigravitySession = useBotStore((s) => s.switchAntigravitySession)
   const startNewAntigravitySession = useBotStore((s) => s.startNewAntigravitySession)
   const [items, setItems] = useState<AntigravityConversationSummary[]>([])
@@ -226,18 +230,16 @@ export function AntigravityConversationsSection({
 
   return (
     <Section
-      title="云端会话 (Cascades)"
+      title={desktopCopy("云端会话", "Cloud sessions")}
       count={items.length}
       action={
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => startNewAntigravitySession(botId)}
-            className="press-icon inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-accent-600 hover:bg-accent-50"
+            className="press-icon inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
           >
-            <MessageSquarePlus className="size-3" />
-            新建
-          </button>
+            <ArkComposeNewSvg className="size-3" />{desktopCopy("新建", "New")}</button>
           <button
             type="button"
             onClick={() => void refresh()}
@@ -251,19 +253,19 @@ export function AntigravityConversationsSection({
       }
     >
       {items.length === 0 ? (
-        <EmptyLine>{loading ? '正在拉取云端会话…' : '暂无云端会话，发一条消息即可创建'}</EmptyLine>
+        <EmptyLine>{loading ? desktopCopy("正在拉取云端会话…", "Loading cloud sessions…") : desktopCopy("暂无云端会话", "No cloud sessions yet")}</EmptyLine>
       ) : (
-        <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">
+        <div className="max-h-64 space-y-0.5 overflow-y-auto pr-0.5">
           {items.map((conv) => {
             const active = conv.conversationId === activeSessionId
             return (
               <div
                 key={conv.conversationId}
                 className={cn(
-                  'group flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 transition-colors',
+                  'group flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 transition-colors',
                   active
-                    ? 'border-accent bg-accent-50/70 text-ink'
-                    : 'border-line bg-surface text-ink hover:bg-hover'
+                    ? 'bg-surface text-ink shadow-xs ring-1 ring-line/70'
+                    : 'text-ink-secondary hover:bg-hover/70 hover:text-ink'
                 )}
               >
                 <button
@@ -277,9 +279,9 @@ export function AntigravityConversationsSection({
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[12px] font-medium">{conv.title}</div>
                     <div className="flex items-center gap-1.5 text-[10.5px] text-ink-muted">
-                      <span>{conv.stepCount} 步</span>
+                      <span>{conv.stepCount}{desktopCopy(" 步", " Step")}</span>
                       {conv.statusLabel === 'running' && (
-                        <span className="text-accent-600">· 运行中</span>
+                        <span className="text-accent-600">{desktopCopy("· 运行中", "· Running")}</span>
                       )}
                       {conv.updatedAtMs > 0 && <span>· {relativeTime(conv.updatedAtMs)}</span>}
                     </div>
@@ -289,7 +291,7 @@ export function AntigravityConversationsSection({
                   type="button"
                   onClick={() => void remove(conv.conversationId)}
                   disabled={deletingId === conv.conversationId}
-                  aria-label="删除会话"
+                  aria-label={desktopCopy("删除会话", "Delete session")}
                   className="press-icon rounded p-1 text-ink-muted opacity-0 transition-opacity hover:bg-status-error/10 hover:text-status-error group-hover:opacity-100"
                 >
                   {deletingId === conv.conversationId ? (
@@ -308,6 +310,7 @@ export function AntigravityConversationsSection({
 }
 
 export function AntigravityEnvironmentsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [envs, setEnvs] = useState<AntigravityEnvironmentInfo[]>([])
   const [workspaces, setWorkspaces] = useState<AntigravityWorkspaceInfo[]>([])
   const [selectedCapsuleId, setSelectedCapsuleId] = useState<string | undefined>()
@@ -346,13 +349,13 @@ export function AntigravityEnvironmentsSection({ accountId }: { accountId: strin
     const b = agyBridge()
     if (!b?.rpc) return
     setSelectedCapsuleId(capsuleId)
-    await b.rpc({ accountId, action: 'setPrefs', capsuleId })
+    await b.rpc({ accountId, action: 'setPrefs', capsuleId: capsuleId ?? '' })
   }
 
   return (
     <>
       <Section
-        title="云端沙盒环境 (Capsules)"
+        title={desktopCopy("云端沙盒环境 (Capsules)", "Cloud Sandbox Environment (Capsules)")}
         count={envs.length}
         action={
           <button
@@ -366,7 +369,7 @@ export function AntigravityEnvironmentsSection({ accountId }: { accountId: strin
         }
       >
         {envs.length === 0 ? (
-          <EmptyLine>{loading ? '正在加载云端沙盒…' : '使用默认 Google 托管云端环境'}</EmptyLine>
+          <EmptyLine>{loading ? desktopCopy("正在加载云端沙盒…", "Loading cloud sandboxes…") : desktopCopy("使用默认 Google 托管云端环境", "Use the default Google-hosted environment")}</EmptyLine>
         ) : (
           <div className="space-y-1">
             {envs.map((env, idx) => {
@@ -401,17 +404,17 @@ export function AntigravityEnvironmentsSection({ accountId }: { accountId: strin
         )}
       </Section>
 
-      <Section title="工作区 (Workspaces)" count={workspaces.length}>
+      <Section title={desktopCopy("工作区", "Workspace")} count={workspaces.length}>
         {workspaces.length === 0 ? (
-          <EmptyLine>暂无已同步的 Antigravity 工作区</EmptyLine>
+          <EmptyLine>{desktopCopy("暂无已同步工作区", "No synced workspaces yet")}</EmptyLine>
         ) : (
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             {workspaces.slice(0, 12).map((ws) => (
               <div
                 key={ws.workspaceUri}
-                className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5"
+                className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-hover/60"
               >
-                <FolderGit2 className="size-3.5 shrink-0 text-ink-muted" />
+                <ArkWorkspaceVaultSvg className="size-3.5 shrink-0 text-ink-muted" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[12px] font-medium text-ink">{ws.displayName}</div>
                   <div className="truncate font-mono text-[10px] text-ink-muted">{ws.workspaceUri}</div>
@@ -426,6 +429,7 @@ export function AntigravityEnvironmentsSection({ accountId }: { accountId: strin
 }
 
 export function AntigravityAgentsSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
   const [agents, setAgents] = useState<AntigravityAgentInfo[]>([])
   const [selectedAgentPath, setSelectedAgentPath] = useState<string | undefined>()
   const [loading, setLoading] = useState(false)
@@ -455,12 +459,12 @@ export function AntigravityAgentsSection({ accountId }: { accountId: string }) {
     if (!b?.rpc) return
     const next = selectedAgentPath === agentId ? undefined : agentId
     setSelectedAgentPath(next)
-    await b.rpc({ accountId, action: 'setPrefs', agentPath: next })
+    await b.rpc({ accountId, action: 'setPrefs', agentPath: next ?? '' })
   }
 
   return (
     <Section
-      title="云端 Agents"
+      title={desktopCopy("云端 Agents", "Cloud agents")}
       count={agents.length}
       action={
         <button
@@ -474,9 +478,9 @@ export function AntigravityAgentsSection({ accountId }: { accountId: string }) {
       }
     >
       {agents.length === 0 ? (
-        <EmptyLine>{loading ? '正在拉取云端 Agents…' : '暂无自定义云端 Agent（默认使用通用 Antigravity Agent）'}</EmptyLine>
+        <EmptyLine>{loading ? desktopCopy("加载云端 Agents…", "Loading cloud agents…") : desktopCopy("默认通用 Antigravity Agent", "Default Antigravity agent")}</EmptyLine>
       ) : (
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {agents.map((ag) => {
             const active = selectedAgentPath === ag.agentId
             return (
@@ -485,19 +489,16 @@ export function AntigravityAgentsSection({ accountId }: { accountId: string }) {
                 type="button"
                 onClick={() => void pickAgent(ag.agentId)}
                 className={cn(
-                  'press flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left',
+                  'press flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors',
                   active
-                    ? 'border-accent bg-accent-50/70 text-ink'
-                    : 'border-line bg-surface text-ink hover:bg-hover'
+                    ? 'bg-surface text-ink shadow-xs ring-1 ring-line/70'
+                    : 'text-ink-secondary hover:bg-hover/70 hover:text-ink'
                 )}
               >
-                <Bot className="size-3.5 shrink-0 text-accent-600" />
+                <PlatformGlyph platform={getPlatform('antigravity')} size="sm" className="size-4 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[12px] font-medium">{ag.displayName}</div>
-                  <div className="flex items-center gap-1 text-[10.5px] text-ink-muted">
-                    <Cpu className="size-2.5" />
-                    <span className="truncate">{ag.agentId}</span>
-                  </div>
+                  <div className="truncate font-mono text-[10px] text-ink-muted">{ag.agentId}</div>
                 </div>
                 {active && <Check className="size-3.5 shrink-0 text-accent-600" />}
               </button>

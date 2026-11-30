@@ -1,24 +1,105 @@
+import { thoughtTools } from '@adapters/gemini/adapter'
 import { create } from 'zustand'
-import { createJSONStorage, persist } from 'zustand/middleware'
-import { getPlatform } from '@adapters/platforms'
+import { persist, type PersistStorage } from 'zustand/middleware'
+import { shallow } from 'zustand/shallow'
 import { adapterRegistry } from '@adapters/registry'
-import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId } from '@adapters/types'
+import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
+import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
+import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
+import { t } from '@/lib/i18n'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
-import { clearNoReplyFlag, createSafeStorage, sanitizePersisted, SEND_HARD_TIMEOUT_MS, SendTimeoutError, toPersistedMessages, withTimeout, deliveryAfterError, createInFlightSet, hasLostAttachments, ATTACHMENTS_LOST_TEXT } from './delivery'
+import { getEventBot } from '@/services/sessionEvents'
+import {
+  disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
+  isCuePlaceholderAgentId, isGenericDsBotName, isGenericGrokName, materializeAccounts,
+  nameOrPlatformDefault, newCueBotName, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, syncedCueBotName, uniqueGroupName
+} from './botNaming'
+import {
+  ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, createSafeStorage, deliveryAfterError,
+  formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT,
+  SEND_TIMEOUT_TEXT, SendTimeoutError, toPersistedMessages, withTimeout
+} from './delivery'
+import {
+  antigravityHistory, cueHistory, dotHistory, dsBotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages,
+  mergeIncomingReply, mergeReplyDelta, museHistory, sameChatMessage
+} from './historyNormalizers'
+import { cancelPlatformTurn } from './platformCancel'
+import { markStalledReply, replyWatchdog } from './replyWatchdog'
 
+export { poolAccountIds, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, uniqueBotName } from './botNaming'
+export { cancelPlatformTurn } from './platformCancel'
+
+let sourceAccounts: BotHubState['accounts'] | undefined
+let persistedAccounts: BotHubState['accounts'] = {}
+
+function partializeWorkspace(state: BotHubState) {
+  if (sourceAccounts !== state.accounts) {
+    sourceAccounts = state.accounts
+    const accounts = Object.fromEntries(Object.entries(state.accounts).map(([id, account]) => {
+      const { pending: _pending, ...saved } = account
+      const previous = persistedAccounts[id]
+      return [id, previous && shallow(previous, saved) ? previous : saved]
+    }))
+    if (!shallow(persistedAccounts, accounts)) persistedAccounts = accounts
+  }
+  return {
+    groups: state.groups,
+    bots: state.bots,
+    accounts: persistedAccounts,
+    messages: state.messages,
+    selectedBotId: state.selectedBotId,
+    collapsedGroups: state.collapsedGroups,
+    dismissedGrokAgents: state.dismissedGrokAgents,
+    dismissedDsBotAgents: state.dismissedDsBotAgents,
+    webSessionByBot: state.webSessionByBot,
+    infoPanelOpen: state.infoPanelOpen,
+    sidebarCollapsed: state.sidebarCollapsed,
+    sidebarWidth: state.sidebarWidth
+  }
+}
+
+type WorkspaceSnapshot = ReturnType<typeof partializeWorkspace>
+let lastWorkspace: WorkspaceSnapshot | undefined
 let warnedStorage = false
-const workspaceStorage = createJSONStorage(() =>
-  createSafeStorage(
-    () => (typeof localStorage === 'undefined' ? undefined : localStorage),
-    (error) => {
-      if (warnedStorage) return
-      warnedStorage = true
-      console.warn('[bothub] could not save workspace:', error instanceof Error ? error.name : 'error')
-    }
-  )
+const workspaceBacking = createSafeStorage(
+  () => (typeof localStorage === 'undefined' ? undefined : localStorage),
+  (error) => {
+    lastWorkspace = undefined
+    if (warnedStorage) return
+    warnedStorage = true
+    console.warn('[bothub] could not save workspace:', error instanceof Error ? error.name : 'error')
+  },
+  { debounceMs: 350 }
 )
+const workspaceStorage: PersistStorage<WorkspaceSnapshot> = {
+  getItem(name) {
+    const saved = workspaceBacking.getItem(name)
+    return saved ? JSON.parse(saved) : null
+  },
+  setItem(name, value) {
+    if (lastWorkspace && shallow(lastWorkspace, value.state)) return
+    const state = value.state
+    lastWorkspace = state
+    workspaceBacking.setItem(name, () => JSON.stringify({
+      ...value,
+      state: { ...state, messages: toPersistedMessages(state.messages) }
+    }))
+  },
+  removeItem(name) {
+    lastWorkspace = undefined
+    workspaceBacking.removeItem(name)
+  }
+}
+
+export const flushWorkspacePersistence = workspaceBacking.flush
+
+if (typeof window !== 'undefined') {
+  window.addEventListener?.('beforeunload', flushWorkspacePersistence)
+  window.addEventListener?.('pagehide', flushWorkspacePersistence)
+}
+if (typeof document !== 'undefined') document.addEventListener('visibilitychange', flushWorkspacePersistence)
 
 const NO_REPLY_TEXT = '已送达，但没有收到回复'
 
@@ -57,6 +138,10 @@ export interface BotHubState {
   paletteKey: number
   /** Show the embedded platform web session instead of the chat (Electron only). */
   webSessionOpen: boolean
+  /** Per-bot remembered WebSession view choice so switching bots and switching back keeps the user's chosen view. */
+  webSessionByBot: Record<string, boolean>
+  /** Optional deep-link URL to open inside the embedded platform web session. */
+  webSessionTargetUrl: string | null
   /** Open the dedicated Grok Bot-style Settings view in the main pane. */
   settingsOpen: boolean
   settingsTab:
@@ -66,16 +151,24 @@ export interface BotHubState {
     | 'dot-accounts'
     | 'grok-accounts'
     | 'hark-accounts'
+    | 'gemini-accounts'
     | 'hermes-accounts'
     | 'antigravity-accounts'
+    | 'cue-accounts'
+    | 'ds-bot-accounts'
+    | 'mcp-hub'
     | 'mobile-sync'
     | 'proxy-pool'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
   activeDocument: import('@/components/chat/NativeDocumentDialog').NativeDocumentTarget | null
   /** Per-bot pending quote-reply target shown in Composer. */
   replyingTo: Record<string, ChatReplyTarget | undefined>
+  hermesSessionErrors: Record<string, string | undefined>
+  chatActionErrors: Record<string, string | undefined>
   /** Per-account Grok agentIds explicitly removed from sidebar so auto-sync respects user deletion until manual sync. */
   dismissedGrokAgents: Record<string, string[]>
+  /** Per-account DS Bot target ids (`bot:<id>` / `room:<id>`) explicitly removed from sidebar until manual sync. */
+  dismissedDsBotAgents: Record<string, string[]>
 
   // Navigation & layout
   selectBot: (botId: string) => void
@@ -98,6 +191,8 @@ export interface BotHubState {
   setAddBotOpen: (open: boolean, initialPlatform?: PlatformId | null) => void
   setOnboardingOpen: (open: boolean) => void
   toggleWebSession: () => void
+  openWebSessionAt: (url?: string | null) => void
+  closeWebSession: () => void
   setSettingsOpen: (
     open: boolean,
     tab?:
@@ -107,8 +202,12 @@ export interface BotHubState {
       | 'dot-accounts'
       | 'grok-accounts'
       | 'hark-accounts'
+      | 'gemini-accounts'
       | 'hermes-accounts'
       | 'antigravity-accounts'
+      | 'cue-accounts'
+      | 'ds-bot-accounts'
+      | 'mcp-hub'
       | 'mobile-sync'
       | 'proxy-pool'
   ) => void
@@ -129,19 +228,29 @@ export interface BotHubState {
 
   // Conversation
   sendMessage: (botId: string, text: string, attachments?: AttachmentMeta[]) => Promise<void>
+  queueMobileMessage: (command: MobileSendCommand) => MobileSendResult
   retryMessage: (botId: string, messageId: string) => Promise<void>
   receiveMessage: (message: IncomingMessage) => void
   /** Upsert a streaming assistant bubble (same id updated as deltas arrive). */
   applyMessageDelta: (messageId: string, conversationId: string, accountId: string, text: string, widgets?: import('@/types').ChatOptionWidget[], tools?: import('@/types').ChatToolCall[], media?: import('@/types').ChatMediaPart[], richWidgets?: import('@/types').ChatRichWidget[]) => void
   setTyping: (botId: string, isTyping: boolean) => void
+  finishReply: (botId: string, stalled?: boolean) => void
   setActivity: (accountId: string, activity: import('@/types').BotActivity | null) => void
   setMessageWidgets: (botId: string, messageId: string, widgets: import('@/types').ChatOptionWidget[]) => void
   selectChatOption: (botId: string, messageId: string, widgetId: string, selectedText: string, optionIndex: number) => Promise<void>
   cancelGeneration: (botId: string) => Promise<void>
   switchMuseSession: (botId: string, sessionId: string) => Promise<void>
   startNewMuseSession: (botId: string) => Promise<void>
+  startNewGrokSession: (botId: string) => Promise<void>
+  applyHarkHistory: (botId: string, accountId: string, sessionId: string, messages: unknown[]) => void
+  switchHarkSession: (botId: string, sessionId: string) => Promise<void>
+  /** Resolves to the new Hark conversation id (undefined if the bot is gone). */
+  startNewHarkSession: (botId: string, title: string) => Promise<string | undefined>
+  switchGeminiSession: (botId: string, sessionId: string) => Promise<void>
+  startNewGeminiSession: (botId: string) => Promise<void>
+  deleteGeminiSession: (botId: string, sessionId: string) => Promise<void>
   switchHermesSession: (botId: string, sessionId: string) => Promise<void>
-  startNewHermesSession: (botId: string) => Promise<void>
+  startNewHermesSession: (botId: string) => Promise<boolean>
   switchAntigravitySession: (botId: string, sessionId: string) => Promise<void>
   startNewAntigravitySession: (botId: string) => void
 
@@ -159,6 +268,8 @@ export interface BotHubState {
   signOutAccount: (accountId: string) => Promise<void>
   /** Remove from bot and wipe the partition (full delete). */
   removeAndClearAccount: (botId: string, accountId: string) => Promise<void>
+  /** Sign out and remove an account that no longer belongs to any bot. */
+  removeOrphanedAccount: (accountId: string) => Promise<void>
   setAccountStatus: (accountId: string, status: ConnectionStatus, detail?: string) => void
   connectAccount: (accountId: string) => Promise<void>
   /** Muse: open same-partition login BrowserWindow. */
@@ -176,6 +287,21 @@ export interface BotHubState {
   openDotLogin: (accountId: string) => Promise<void>
   /** Antigravity: open Google Antigravity login window (antigravity.google.com). */
   openAntigravityLogin: (accountId: string) => Promise<void>
+  /** Cue: open Cue login window (or system browser when `openInBrowser` is true). */
+  openCueLogin: (accountId: string, openInBrowser?: boolean) => Promise<void>
+  /** Cue: import Cue/Manus credentials (Bearer JWT, API key, Cookie, or JSON) and sync bots. */
+  importCueCredentials: (accountId: string, credential: string) => Promise<void>
+  /** Sync all Agents under a Cue account so each account/agent gets a distinct sidebar Bot. */
+  syncCueAccountBots: (
+    accountId: string,
+    opts?: { selectFirst?: boolean; preferredGroupId?: string }
+  ) => Promise<number>
+  syncDsBotAccountBots: (
+    accountId: string,
+    opts?: { selectFirst?: boolean; preferredGroupId?: string; includeDismissed?: boolean }
+  ) => Promise<number>
+  /** Hydrate full Cue session history (older turns + latest messages) for a Cue bot. */
+  hydrateCueBotHistory: (botId: string) => Promise<number>
   /** Inject Grok accessToken (or mark main-captured PKCE session active) in adapter. */
   setGrokAccessToken: (
     accountId: string,
@@ -191,182 +317,365 @@ export interface BotHubState {
   resetWorkspace: () => Promise<void>
 }
 
-
-function uniqueGroupName(groups: BotGroup[], base = 'New section'): string {
-  const taken = new Set(groups.map((g) => g.name.toLowerCase()))
-  if (!taken.has(base.toLowerCase())) return base
-  for (let n = 2; ; n++) {
-    const candidate = `${base} ${n}`
-    if (!taken.has(candidate.toLowerCase())) return candidate
-  }
-}
-
 const seed = createSeed()
 
 export const SIDEBAR_MIN = 240
 export const SIDEBAR_MAX = 400
 export const SIDEBAR_DEFAULT = 280
 
-/** Turn form drafts into account ids, creating BotAccounts for new ones. */
-function materializeAccounts(
-  platformId: PlatformId,
-  drafts: AccountDraft[],
-  existing: Record<string, BotAccount>
-): { ids: string[]; created: Record<string, BotAccount> } {
-  const ids: string[] = []
-  const created: Record<string, BotAccount> = {}
-  for (const draft of drafts) {
-    const displayName = draft.displayName.trim() || draft.handle.trim()
-    // Keep drafts that already have a partition account id even if the name is empty.
-    if (!displayName && !draft.accountId) continue
-    if (draft.accountId && existing[draft.accountId]) {
-      if (!ids.includes(draft.accountId)) ids.push(draft.accountId)
-      continue
-    }
-    const id = draft.accountId ?? createId('acc')
-    created[id] = {
-      id,
-      platformId,
-      displayName: displayName || getPlatform(platformId).name,
-      handle: draft.handle.trim(),
-      status: 'offline',
-      ...(draft.importKey ? { importKey: draft.importKey } : {})
-    }
-    ids.push(id)
-  }
-  return { ids, created }
-}
-
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'Something went wrong.'
+  return error instanceof Error ? formatDeliveryError(error, 'Something went wrong.') : 'Something went wrong.'
 }
 
-function prevMediaMerge(
-  prev: import('@/types').ChatMediaPart[] | undefined,
-  incoming: import('@/types').ChatMediaPart[] | undefined
-): import('@/types').ChatMediaPart[] | undefined {
-  if (incoming?.length) return incoming
-  return prev
-}
-
-function normalizeDotMsgId(rawId: string, role: 'user' | 'bot'): string {
-  const clean = rawId.replace(/^(dot_u_|dot_)+/, '')
-  return role === 'user' ? `dot_u_${clean}` : `dot_${clean}`
-}
-
-function isOmittedPlaceholderText(text: string): boolean {
-  return text.startsWith('[消息内容较大') || text.startsWith('[Message body omitted')
-}
-
-function mergeHydratedMessages(existing: ChatMessage[], hydrated: ChatMessage[]): ChatMessage[] {
-  if (hydrated.length === 0) return existing
-  const targetAgentId = hydrated.find((m) => m.agentId)?.agentId
-  const normalizedExisting = existing
-    .filter((m) => !targetAgentId || !m.agentId || m.agentId === targetAgentId)
-    .map((m) =>
-      m.id.startsWith('dot_dot_') ? { ...m, id: m.id.replace(/^dot_dot_/, 'dot_') } : m
-    )
-  const hydratedById = new Map(hydrated.map((m) => [m.id, m]))
-  const keptLocal: ChatMessage[] = []
-  const earliestHydratedTs = hydrated[0]?.createdAt ?? 0
-
-  for (const localMsg of normalizedExisting) {
-    if (hydratedById.has(localMsg.id)) continue
-    // If this was a local user message (`msg_...`) that now exists in `hydrated` from the server, skip the duplicate
-    if (
-      localMsg.role === 'user' &&
-      localMsg.id.startsWith('msg_') &&
-      (localMsg.delivery === 'sent' || localMsg.delivery === 'no-reply' || localMsg.delivery === 'accepted') &&
-      hydrated.some(
-        (h) =>
-          h.role === 'user' &&
-          h.text.trim() === localMsg.text.trim() &&
-          Math.abs(h.createdAt - localMsg.createdAt) < 120_000
-      )
-    ) {
-      continue
-    }
-    // Keep older history before the hydrated window, or in-flight/failed local messages, or newer real-time messages
-    if (
-      localMsg.delivery === 'sending' ||
-      localMsg.delivery === 'accepted' ||
-      localMsg.delivery === 'failed' ||
-      localMsg.createdAt < earliestHydratedTs - 1000 ||
-      localMsg.createdAt > (hydrated[hydrated.length - 1]?.createdAt ?? 0) + 1000
-    ) {
-      keptLocal.push(localMsg)
-    }
-  }
-
-  const combined = [...keptLocal, ...hydrated]
-  combined.sort((a, b) => a.createdAt - b.createdAt)
-  const seen = new Set<string>()
-  return combined.filter((m) => {
-    if (seen.has(m.id)) return false
-    seen.add(m.id)
-    return true
-  })
-}
-
-/** Pool bookkeeping lists: Muse, Grok & Dot accounts can receive pool assignments; Hark accounts keep their slot. */
-export function poolAccountIds(accounts: Record<string, { id: string; platformId: string }>): {
-  museIds: string[]
-  grokIds: string[]
-  dotIds: string[]
-  harkIds: string[]
-  assignableIds: string[]
-} {
-  const all = Object.values(accounts)
-  const museIds = all.filter((a) => a.platformId === 'meta-muse').map((a) => a.id)
-  const grokIds = all.filter((a) => a.platformId === 'grok').map((a) => a.id)
-  const dotIds = all.filter((a) => a.platformId === 'dot').map((a) => a.id)
-  const harkIds = all.filter((a) => a.platformId === 'hark').map((a) => a.id)
-  return {
-    museIds,
-    grokIds,
-    dotIds,
-    harkIds,
-    assignableIds: [...museIds, ...grokIds, ...dotIds]
-  }
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record
+  const { [key]: _removed, ...rest } = record
+  return rest
 }
 
 export const useBotStore = create<BotHubState>()(
   persist((set, get) => {
   const updateMessage = (botId: string, messageId: string, patch: Partial<ChatMessage>) =>
-    set((state) => ({
-      messages: {
-        ...state.messages,
-        [botId]: (state.messages[botId] ?? []).map((m) => (m.id === messageId ? { ...m, ...patch } : m))
+    set((state) => {
+      const list = state.messages[botId]
+      if (!list?.some((m) => m.id === messageId)) return state
+      return {
+        messages: { ...state.messages, [botId]: list.map((m) => (m.id === messageId ? { ...m, ...patch } : m)) }
       }
-    }))
+    })
 
   const patchBot = (botId: string, patch: (bot: Bot) => Partial<Bot>) =>
     set((state) => ({ bots: state.bots.map((b) => (b.id === botId ? { ...b, ...patch(b) } : b)) }))
+
+  // An account or session can be selected again while an earlier request for it is still pending.
+  const sessionSelections = new Map<string, symbol>()
+  const markSessionSelection = (botId: string) => {
+    const selection = Symbol()
+    sessionSelections.set(botId, selection)
+    return selection
+  }
+  const isCurrentSession = (bot: Bot, selection: symbol | undefined): boolean => {
+    if (sessionSelections.get(bot.id) !== selection) return false
+    const current = get().bots.find((b) => b.id === bot.id)
+    return Boolean(current && current.activeAccountId === bot.activeAccountId && current.selectedAgentId === bot.selectedAgentId &&
+      current.activeSessionId === bot.activeSessionId &&
+      current.hermesSessionKey === bot.hermesSessionKey)
+  }
+  // Keep the previous transcript visible during a manual history load. The
+  // baseline identifies which messages are from that transcript at commit.
+  const transcriptTransitions = new Map<string, { sessionId: string; previous: ChatMessage[] }>()
+  const finalizedReplies = new WeakSet<ChatMessage>()
+  const accountGenerations = new Map<string, symbol>()
+  const cueRosterGenerations = new Map<string, symbol>()
+  const accountConnections = new Map<string, { transport?: Promise<ConnectionStatus> }>()
+  const cueCredentialImports = new Map<string, Promise<unknown>>()
+  const accountCleanup = new Map<string, Promise<void>>()
+  let workspaceGeneration = Symbol()
+  let credentialCleanup: Promise<void> | undefined
+  const invalidateAccount = (id: string) => accountGenerations.set(id, Symbol())
+  const watchAccount = (id: string) => {
+    const generation = accountGenerations.get(id)
+    const workspace = workspaceGeneration
+    return () => accountGenerations.get(id) === generation && workspaceGeneration === workspace
+  }
+
+  const invalidateCueRoster = (bot: Bot, accountIds: string[]) => {
+    if (bot.platformId !== 'cue') return
+    for (const accountId of accountIds) cueRosterGenerations.set(accountId, Symbol())
+  }
+
+  const applyAccountLive = (
+    accountsMap: Record<string, BotAccount>,
+    accountId: string,
+    phase: 'online' | 'busy',
+    onlyFrom?: ReadonlyArray<ConnectionStatus>
+  ): Record<string, BotAccount> => {
+    const acc = accountsMap[accountId]
+    if (!acc) return accountsMap
+    if (acc.status === 'attention') return accountsMap
+    if (onlyFrom && !onlyFrom.includes(acc.status)) return accountsMap
+    if (acc.status === phase && acc.statusDetail === undefined) return accountsMap
+    return {
+      ...accountsMap,
+      [accountId]: { ...acc, status: phase, statusDetail: undefined }
+    }
+  }
+
+  const applySettleAccountBusy = (
+    accountsMap: Record<string, BotAccount>,
+    activityMap: Record<string, import('@/types').BotActivity>,
+    typingMap: Record<string, boolean>,
+    botsList: ReadonlyArray<Bot>,
+    accountId: string,
+    botId?: string
+  ): Record<string, BotAccount> => {
+    const acc = accountsMap[accountId]
+    if (!acc || acc.status !== 'busy') return accountsMap
+    if (activityMap[accountId]?.busy) return accountsMap
+    if (botId && typingMap[botId] === true) return accountsMap
+    if (botsList.some((b) => b.activeAccountId === accountId && typingMap[b.id] === true)) {
+      return accountsMap
+    }
+    return {
+      ...accountsMap,
+      [accountId]: { ...acc, status: 'online', statusDetail: undefined }
+    }
+  }
+
+  const clearedTurn = (state: BotHubState, bot: Bot) => {
+    replyWatchdog.forget(bot.id)
+    const typing = omitKey(state.typing, bot.id)
+    const accountId = bot.activeAccountId
+    const otherTurn = state.bots.some((b) => b.id !== bot.id && b.activeAccountId === accountId && typing[b.id])
+    const activity = otherTurn ? state.activity : omitKey(state.activity, accountId)
+    const accounts = applySettleAccountBusy(state.accounts, activity, typing, state.bots, accountId)
+    return { typing, activity, accounts }
+  }
+
+  const clearedSession = (state: BotHubState, bot: Bot) => ({
+    ...clearedTurn(state, bot),
+    replyingTo: omitKey(state.replyingTo, bot.id),
+    chatActionErrors: omitKey(state.chatActionErrors, bot.id)
+  })
+
+  const withIncomingReply = (
+    state: BotHubState, bot: Bot, list: ChatMessage[], isNew: boolean, accounts = state.accounts
+  ) => {
+    const selected = state.selectedBotId === bot.id
+    const accountId = bot.activeAccountId
+    const account = accounts[accountId]
+    if (account && isNew) {
+      const unread = selected ? 0 : (account.unread ?? 0) + 1
+      if (unread !== (account.unread ?? 0)) accounts = { ...accounts, [accountId]: { ...account, unread } }
+    }
+    return {
+      accounts,
+      messages: { ...state.messages, [bot.id]: list },
+      bots: isNew && !selected
+        ? state.bots.map((b) => b.id === bot.id ? { ...b, unread: b.unread + 1 } : b)
+        : state.bots
+    }
+  }
+
+  const setFreshSession = (bot: Bot, activeSessionId: string | undefined, hermesSessionKey?: string) => {
+    transcriptTransitions.delete(bot.id)
+    set((state) => ({
+      ...clearedSession(state, bot),
+      bots: state.bots.map((b) => b.id === bot.id
+        ? { ...b, activeSessionId, ...(hermesSessionKey ? { hermesSessionKey } : {}) }
+        : b),
+      messages: { ...state.messages, [bot.id]: [] }
+    }))
+  }
+
+  const beginHistorySelection = (bot: Bot, sessionId: string) => {
+    const selection = markSessionSelection(bot.id)
+    const before = get().messages[bot.id] ?? []
+    if (bot.activeSessionId !== sessionId) {
+      transcriptTransitions.set(bot.id, { sessionId, previous: before })
+      set((state) => ({
+        ...clearedSession(state, bot),
+        bots: state.bots.map((b) => b.id === bot.id ? { ...b, activeSessionId: sessionId } : b)
+      }))
+    } else {
+      setChatActionError(bot.id)
+    }
+    return { selection, before, target: { ...bot, activeSessionId: sessionId } }
+  }
+
+  const commitHistory = (bot: Bot, selection: symbol, before: ChatMessage[], history: ChatMessage[]) => {
+    set((state) => {
+      if (!isCurrentSession(bot, selection)) return state
+      const transition = transcriptTransitions.get(bot.id)
+      const previous = transition && transition.sessionId === bot.activeSessionId
+        ? new Set(transition.previous.map((m) => m.id)) : undefined
+      transcriptTransitions.delete(bot.id)
+      const local = (state.messages[bot.id] ?? []).filter((m) => !previous?.has(m.id))
+      return {
+        messages: { ...state.messages, [bot.id]: mergeHydratedMessages(local, history, before) },
+        accounts: applyAccountLive(state.accounts, bot.activeAccountId, 'online', ['offline', 'error'])
+      }
+    })
+  }
+
+  const ensureAccountLive = (
+    accountId: string,
+    phase: 'online' | 'busy',
+    opts?: { onlyFrom?: ReadonlyArray<ConnectionStatus> }
+  ) =>
+    set((state) => {
+      const nextAccounts = applyAccountLive(state.accounts, accountId, phase, opts?.onlyFrom)
+      return nextAccounts === state.accounts ? state : { accounts: nextAccounts }
+    })
+
+  const settleAccountBusy = (accountId: string, botId?: string) =>
+    set((state) => {
+      const nextAccounts = applySettleAccountBusy(
+        state.accounts,
+        state.activity,
+        state.typing,
+        state.bots,
+        accountId,
+        botId
+      )
+      return nextAccounts === state.accounts ? state : { accounts: nextAccounts }
+    })
+
+  const pendingHarkSelections = new Map<string, symbol>()
+  const loadHarkSession = async (bot: Bot, sessionId: string | undefined, selection: symbol | undefined) => {
+    const accountId = bot.activeAccountId
+    const accountIsCurrent = watchAccount(accountId)
+    const isCurrent = () => accountIsCurrent() && isCurrentSession(bot, selection)
+    const before = get().messages[bot.id] ?? []
+    let result
+    try {
+      result = await electronBridge()?.hark?.rpc(sessionId
+        ? { accountId, op: 'conversationSnapshot', conversationId: sessionId }
+        : { accountId, op: 'mainConversation' })
+    } catch (error) {
+      if (isCurrent()) throw error
+      return
+    }
+    if (!isCurrent()) return
+    if (!result?.ok) throw new Error(result?.message ?? 'Hark unavailable')
+    const id = (result.data as { conversationId?: string } | null)?.conversationId
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Hark returned no conversation ID')
+    if (sessionId && sessionId !== id) throw new Error('Hark returned a different conversation')
+    const history = harkHistory(result.data, bot.id, accountId)
+    set((state) => {
+      if (!isCurrent()) return state
+      const switched = Boolean(bot.activeSessionId && bot.activeSessionId !== id)
+      const turn = switched ? clearedSession(state, bot) : undefined
+      return {
+        ...turn,
+        ...(bot.activeSessionId !== id ? { bots: state.bots.map((b) => b.id === bot.id ? { ...b, activeSessionId: id } : b) } : {}),
+        messages: { ...state.messages, [bot.id]: switched ? history : mergeHydratedMessages(state.messages[bot.id] ?? [], history, before) },
+        accounts: applyAccountLive(turn?.accounts ?? state.accounts, accountId, 'online', ['offline', 'error'])
+      }
+    })
+  }
+
+  const setHermesSessionError = (botId: string, error?: string) =>
+    set((state) => ({ hermesSessionErrors: { ...state.hermesSessionErrors, [botId]: error } }))
+
+  const setChatActionError = (botId: string, error?: string) =>
+    set((state) => {
+      if (state.chatActionErrors[botId] === error) return state
+      return {
+        chatActionErrors: error ? { ...state.chatActionErrors, [botId]: error } : omitKey(state.chatActionErrors, botId)
+      }
+    })
+
+  const reportHistoryError = (bot: Bot, selection: symbol, error: unknown) => {
+    if (isCurrentSession(bot, selection)) setChatActionError(bot.id, errorMessage(error))
+    return undefined
+  }
 
   const patchAccount = (accountId: string, patch: Partial<BotAccount>) =>
     set((state) => {
       const account = state.accounts[accountId]
       if (!account) return state
-      return { accounts: { ...state.accounts, [accountId]: { ...account, ...patch } } }
+      const next = { ...account, ...patch }
+      return shallow(account, next) ? state : { accounts: { ...state.accounts, [accountId]: next } }
     })
 
-  const inFlight = createInFlightSet()
+  const cleanupAccount = (account: BotAccount): Promise<void> => {
+    const { id: accountId, platformId } = account
+    const pending = accountCleanup.get(accountId)
+    if (pending) return pending
+    const connection = accountConnections.get(accountId)
+    const credentialImport = cueCredentialImports.get(accountId)
+    const job = Promise.resolve().then(async () => {
+      await Promise.allSettled([connection?.transport, credentialImport])
+      const bridge = electronBridge()
+      const adapter = adapterRegistry.get(platformId)
+      await Promise.resolve().then(() => adapter?.disconnect(accountId)).catch(() => undefined)
+      try {
+        if (platformId === 'meta-muse' && bridge?.muse?.signOut) {
+          await bridge.muse.signOut(accountId)
+        } else {
+          try {
+            const platformBridge = platformId === 'grok' ? bridge?.grok
+              : platformId === 'dot' ? bridge?.dot
+              : platformId === 'hark' ? bridge?.hark
+              : platformId === 'gemini' ? bridge?.gemini
+              : platformId === 'hermes' ? bridge?.hermes
+              : platformId === 'antigravity' ? bridge?.antigravity
+              : platformId === 'cue' ? bridge?.cue
+              : platformId === 'ds-bot' ? bridge?.dsBot : undefined
+            await platformBridge?.clearAuth?.(accountId)
+          } finally {
+            if (platformId === 'grok') (adapter as { clearAuth?: (id: string) => void })?.clearAuth?.(accountId)
+            if (platformId !== 'hermes' && platformId !== 'ds-bot') {
+              await bridge?.webViews?.clearPartition?.(accountId)
+            }
+          }
+        }
+        patchAccount(accountId, { status: 'offline', statusDetail: 'Signed out', unread: 0 })
+      } catch (error) {
+        patchAccount(accountId, { statusDetail: errorMessage(error) })
+      }
+    }).finally(() => {
+      accountCleanup.delete(accountId)
+      patchAccount(accountId, { pending: false })
+      flushWorkspacePersistence()
+    })
+    accountCleanup.set(accountId, job)
+    patchAccount(accountId, { pending: true })
+    return job
+  }
 
-  /** Hand a stored user message to the bot's platform adapter. */
-  const deliver = async (botId: string, messageId: string) => {
-    if (!inFlight.enter(messageId)) return
+  const cueHistoryRequests = new Map<string, symbol | undefined>()
+
+  const hydrateCueHistoryForBot = async (accountId: string, bot: Bot): Promise<number> => {
+    const bridge = electronBridge()
+    if (!bridge?.cue?.rpc || accountId !== bot.activeAccountId) return 0
+    const selection = sessionSelections.get(bot.id)
+    const accountIsCurrent = watchAccount(accountId)
+    if (!isCurrentSession(bot, selection)) return 0
+    const key = JSON.stringify([bot.id, accountId, bot.selectedAgentId, bot.activeSessionId])
+    if (cueHistoryRequests.has(key) && cueHistoryRequests.get(key) === selection) return 0
+    cueHistoryRequests.set(key, selection)
+    const before = get().messages[bot.id] ?? []
     try {
-      await deliverOnce(botId, messageId)
+      const res = await bridge.cue
+        .rpc({
+          accountId,
+          op: 'getHistory',
+          sessionId: bot.activeSessionId,
+          agentId: bot.selectedAgentId,
+          limit: 300
+        })
+        .catch(() => null)
+      if (!res?.ok || !res.data || typeof res.data !== 'object') return 0
+      const data = res.data as { sessionId?: unknown; messages?: unknown }
+      const resolvedSessionId = trimStr(data.sessionId) || undefined
+      if ((bot.activeSessionId && resolvedSessionId && bot.activeSessionId !== resolvedSessionId) ||
+          !accountIsCurrent() || !isCurrentSession(bot, selection)) return 0
+      const hydrated = cueHistory(data.messages, bot.id, accountId, bot.selectedAgentId)
+      if (hydrated.length > 0 || (resolvedSessionId && resolvedSessionId !== bot.activeSessionId)) {
+        set((s) => ({
+          ...(resolvedSessionId && resolvedSessionId !== bot.activeSessionId
+            ? { bots: s.bots.map((b) => b.id === bot.id ? { ...b, activeSessionId: resolvedSessionId } : b) }
+            : {}),
+          messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before) }
+        }))
+      }
+      return hydrated.length
     } finally {
-      inFlight.leave(messageId)
+      if (cueHistoryRequests.get(key) === selection) cueHistoryRequests.delete(key)
     }
   }
 
-  const deliverOnce = async (botId: string, messageId: string) => {
+  const attempts = createDeliveryAttempts()
+
+  /** Hand a stored user message to the bot's platform adapter. */
+  const deliver = async (botId: string, messageId: string, retry = false) => {
     const state = get()
     const bot = state.bots.find((b) => b.id === botId)
     const message = state.messages[botId]?.find((m) => m.id === messageId)
-    if (!bot || !message) return
+    if (!bot || !message || bot.activeAccountId !== message.accountId ||
+        (message.agentId && message.agentId !== bot.selectedAgentId)) return
 
     const adapter = adapterRegistry.get(bot.platformId)
     if (!adapter) {
@@ -374,54 +683,119 @@ export const useBotStore = create<BotHubState>()(
       return
     }
 
-    const applyReceipt = (receipt: import('@adapters/types').SendReceipt) => {
-      if (receipt.sessionId && receipt.sessionId !== bot.activeSessionId) {
+    const key = JSON.stringify([botId, messageId])
+    const attempt = attempts.begin(key)
+    if (!attempt) return
+    const finish = () => attempts.finish(key, attempt)
+    const accountIsCurrent = watchAccount(message.accountId)
+    const isCurrent = () => attempts.isCurrent(key, attempt) && accountIsCurrent() &&
+      get().messages[botId]?.some((m) => m.id === messageId && m.accountId === message.accountId)
+    const selection = sessionSelections.get(botId)
+    if (retry) updateMessage(botId, messageId, { delivery: 'sending', error: undefined })
+
+    const applyReceipt = (receipt: SendReceipt) => {
+      if (!isCurrent()) return
+      const loading = transcriptTransitions.get(botId)
+      if (receipt.sessionId && receipt.sessionId !== bot.activeSessionId && isCurrentSession(bot, selection) &&
+          (!loading || loading.sessionId !== bot.activeSessionId)) {
         patchBot(botId, () => ({ activeSessionId: receipt.sessionId }))
       }
-      updateMessage(
-        botId,
-        messageId,
-        receipt.noReply ? { delivery: 'no-reply', error: NO_REPLY_TEXT } : { delivery: 'sent', error: undefined }
-      )
+      const current = get().messages[botId]?.find((m) => m.id === messageId)
+      if (current?.delivery !== 'sent') {
+        updateMessage(botId, messageId, receipt.noReply
+          ? { delivery: 'no-reply', error: NO_REPLY_TEXT }
+          : { delivery: 'sent', error: undefined })
+      }
+      ensureAccountLive(message.accountId, 'online', { onlyFrom: ['offline', 'error'] })
+      settleAccountBusy(message.accountId, botId)
     }
 
     let accepted = false
+    let timedOut = false
     const onAccepted = () => {
-      if (accepted) return
+      if (accepted || !isCurrent()) return
       accepted = true
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (current?.delivery === 'sending') updateMessage(botId, messageId, { delivery: 'accepted', error: undefined })
+      ensureAccountLive(message.accountId, 'online', { onlyFrom: ['offline', 'error'] })
+    }
+    const applyError = (error: unknown, late = false) => {
+      if (!isCurrent()) return
+      if (error instanceof SendTimeoutError && isCurrentSession(bot, selection)) get().finishReply(botId)
+      const current = get().messages[botId]?.find((m) => m.id === messageId)
+      if (!current || current.delivery === 'sent') return
+      if (error instanceof SendTimeoutError) {
+        updateMessage(botId, messageId, { delivery: 'no-reply', error: SEND_STILL_PENDING_TEXT })
+      } else if (error instanceof AdapterError && error.code === 'no-reply') {
+        updateMessage(botId, messageId, deliveryAfterError(accepted, 'no-reply', error.message || NO_REPLY_TEXT))
+      } else if (late && !accepted) {
+        updateMessage(botId, messageId, { delivery: 'no-reply', error: SEND_TIMEOUT_TEXT })
+      } else {
+        updateMessage(botId, messageId, deliveryAfterError(accepted, 'other', errorMessage(error)))
+      }
     }
 
     try {
+      const outboundText =
+        message.replyQuote && bot.platformId !== 'grok'
+          ? `> ${message.replyQuote.replace(/\n/g, '\n> ')}\n\n${message.text}`
+          : message.text
       const receipt = await withTimeout(
         adapter.sendMessage({
+          userMessageId: messageId,
           conversationId: botId,
           accountId: message.accountId,
+          agentId: bot.selectedAgentId,
           sessionId: bot.activeSessionId,
-          text: message.text,
+          ...(bot.hermesSessionKey ? { hermesSessionKey: bot.hermesSessionKey } : {}),
+          text: outboundText,
           attachments: message.attachments,
           replyToId: message.replyToId,
           replyQuote: message.replyQuote,
           onAccepted
         }),
         SEND_HARD_TIMEOUT_MS,
-        // The adapter answered after we gave up: show what really happened.
         (late) => {
-          if (late.ok) applyReceipt(late.value)
+          try {
+            if (late.ok) applyReceipt(late.value)
+            else applyError(late.error, true)
+          } finally {
+            finish()
+          }
         }
       )
       applyReceipt(receipt)
     } catch (error) {
-      if (error instanceof AdapterError && error.code === 'no-reply') {
-        updateMessage(botId, messageId, deliveryAfterError(accepted, 'no-reply', error.message || NO_REPLY_TEXT))
-      } else if (error instanceof SendTimeoutError) {
-        updateMessage(botId, messageId, deliveryAfterError(accepted, 'timeout', error.message))
-        get().setTyping(botId, false)
-      } else {
-        updateMessage(botId, messageId, deliveryAfterError(accepted, 'other', errorMessage(error)))
-      }
+      timedOut = error instanceof SendTimeoutError
+      applyError(error)
+    } finally {
+      if (!timedOut) finish()
     }
+  }
+
+  const enqueueUserMessage = (bot: Bot, text: string, attachments?: AttachmentMeta[], clientMessageId?: string) => {
+    const botId = bot.id
+    const replyTarget = clientMessageId ? undefined : get().replyingTo[botId]
+    const message: ChatMessage = {
+      id: clientMessageId ?? createId('msg'),
+      botId,
+      accountId: bot.activeAccountId,
+      ...(bot.selectedAgentId ? { agentId: bot.selectedAgentId } : {}),
+      role: 'user',
+      text,
+      createdAt: Date.now(),
+      delivery: 'sending',
+      ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {}),
+      attachments: attachments?.length ? attachments : undefined
+    }
+    set((state) => {
+      const { [botId]: _clearedReply, ...restReplies } = state.replyingTo
+      return {
+        replyingTo: clientMessageId ? state.replyingTo : restReplies,
+        messages: { ...state.messages, [botId]: [...(state.messages[botId] ?? []), message] }
+      }
+    })
+    return message.id
   }
 
   return {
@@ -441,11 +815,16 @@ export const useBotStore = create<BotHubState>()(
     paletteQuery: '',
     paletteKey: 0,
     webSessionOpen: false,
+    webSessionByBot: {},
+    webSessionTargetUrl: null,
     settingsOpen: false,
     settingsTab: 'overview',
     activeDocument: null,
     replyingTo: {},
+    hermesSessionErrors: {},
+    chatActionErrors: {},
     dismissedGrokAgents: {},
+    dismissedDsBotAgents: {},
 
     setActiveDocument: (doc) => set({ activeDocument: doc }),
 
@@ -469,7 +848,9 @@ export const useBotStore = create<BotHubState>()(
         return { messages: { ...state.messages, [botId]: nextList } }
       }),
 
-    selectBot: (botId) =>
+    selectBot: (botId) => {
+      const prevBotId = get().selectedBotId
+      const prevWebOpen = get().webSessionOpen
       set((state) => {
         const targetBot = state.bots.find((b) => b.id === botId)
         let nextAccounts = state.accounts
@@ -484,9 +865,20 @@ export const useBotStore = create<BotHubState>()(
             }
           }
         }
+        const rememberedMap =
+          state.selectedBotId && state.selectedBotId !== botId
+            ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: state.webSessionOpen }
+            : (state.webSessionByBot ?? {})
+        const nextWebSessionOpen =
+          state.selectedBotId === botId
+            ? state.webSessionOpen
+            : Boolean(botId && rememberedMap[botId])
         return {
           selectedBotId: botId,
           settingsOpen: false,
+          webSessionOpen: nextWebSessionOpen,
+          webSessionByBot: rememberedMap,
+          webSessionTargetUrl: state.selectedBotId === botId ? state.webSessionTargetUrl : null,
           activeDocument:
             state.activeDocument && targetBot?.accountIds.includes(state.activeDocument.accountId)
               ? state.activeDocument
@@ -494,7 +886,25 @@ export const useBotStore = create<BotHubState>()(
           accounts: nextAccounts,
           bots: state.bots.map((b) => (b.id === botId && b.unread > 0 ? { ...b, unread: 0 } : b))
         }
-      }),
+      })
+      if (prevWebOpen && prevBotId && prevBotId !== botId) {
+        const prevBot = get().bots.find((b) => b.id === prevBotId)
+        const prevAcc = prevBot ? get().accounts[prevBot.activeAccountId] : undefined
+        if (prevAcc && (prevAcc.status === 'offline' || prevAcc.status === 'error') && !prevAcc.pending) {
+          void get().connectAccount(prevAcc.id)
+        }
+      }
+      if (botId) {
+        const nextBot = get().bots.find((b) => b.id === botId)
+        const nextAcc = nextBot ? get().accounts[nextBot.activeAccountId] : undefined
+        if (nextAcc && (nextAcc.status === 'offline' || nextAcc.status === 'error') && !nextAcc.pending) {
+          void get().connectAccount(nextAcc.id)
+        }
+        if (nextBot?.platformId === 'cue' && nextAcc && (nextAcc.status === 'online' || nextAcc.status === 'busy')) {
+          void hydrateCueHistoryForBot(nextAcc.id, nextBot)
+        }
+      }
+    },
 
     toggleGroup: (groupId) =>
       set((state) => ({
@@ -503,20 +913,10 @@ export const useBotStore = create<BotHubState>()(
 
     addGroup: (name) => {
       const id = createId('grp')
-      set((state) => {
-        const requested = name?.trim()
-        const finalName = requested
-          ? (
-              state.groups.some((g) => g.name.toLowerCase() === requested.toLowerCase())
-                ? uniqueGroupName(state.groups, requested)
-                : requested
-            )
-          : uniqueGroupName(state.groups)
-        return {
-          groups: [...state.groups, { id, name: finalName }],
-          collapsedGroups: { ...state.collapsedGroups, [id]: false }
-        }
-      })
+      set((state) => ({
+        groups: [...state.groups, { id, name: uniqueGroupName(state.groups, name?.trim() || undefined) }],
+        collapsedGroups: { ...state.collapsedGroups, [id]: false }
+      }))
       return id
     },
 
@@ -591,7 +991,55 @@ export const useBotStore = create<BotHubState>()(
 
     setOnboardingOpen: (open) => set({ onboardingOpen: open }),
 
-    toggleWebSession: () => set((state) => ({ webSessionOpen: !state.webSessionOpen })),
+    toggleWebSession: () => {
+      const wasOpen = get().webSessionOpen
+      const selectedBotId = get().selectedBotId
+      set((state) => {
+        const nextOpen = !state.webSessionOpen
+        return {
+          webSessionOpen: nextOpen,
+          webSessionByBot: state.selectedBotId
+            ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: nextOpen }
+            : (state.webSessionByBot ?? {}),
+          webSessionTargetUrl: state.webSessionOpen ? null : state.webSessionTargetUrl
+        }
+      })
+      if (selectedBotId) {
+        const bot = get().bots.find((b) => b.id === selectedBotId)
+        const acc = bot ? get().accounts[bot.activeAccountId] : undefined
+        if (wasOpen && acc && (acc.status === 'offline' || acc.status === 'error')) {
+          void get().connectAccount(acc.id)
+        }
+      }
+    },
+
+    openWebSessionAt: (url) =>
+      set((state) => ({
+        webSessionOpen: true,
+        webSessionByBot: state.selectedBotId
+          ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: true }
+          : (state.webSessionByBot ?? {}),
+        webSessionTargetUrl: url && /^https?:\/\//i.test(url) ? url : null
+      })),
+
+    closeWebSession: () => {
+      const wasOpen = get().webSessionOpen
+      const selectedBotId = get().selectedBotId
+      set((state) => ({
+        webSessionOpen: false,
+        webSessionByBot: state.selectedBotId
+          ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: false }
+          : (state.webSessionByBot ?? {}),
+        webSessionTargetUrl: null
+      }))
+      if (wasOpen && selectedBotId) {
+        const bot = get().bots.find((b) => b.id === selectedBotId)
+        const acc = bot ? get().accounts[bot.activeAccountId] : undefined
+        if (acc && (acc.status === 'offline' || acc.status === 'error')) {
+          void get().connectAccount(acc.id)
+        }
+      }
+    },
 
     setSettingsOpen: (open, tab) =>
       set((state) => ({
@@ -636,7 +1084,7 @@ export const useBotStore = create<BotHubState>()(
 
       const bot: Bot = {
         id: input.id ?? createId('bot'),
-        name: input.name.trim() || getPlatform(input.platformId).name,
+        name: nameOrPlatformDefault(input.name, input.platformId),
         emoji: input.emoji ?? '🤖',
         avatar: input.avatar,
         ...(input.avatarShape ? { avatarShape: input.avatarShape } : {}),
@@ -653,22 +1101,32 @@ export const useBotStore = create<BotHubState>()(
         unread: 0
       }
 
-      set((s) => ({
-        groups,
-        bots: [...s.bots, bot],
-        accounts: { ...s.accounts, ...created },
-        messages: { ...s.messages, [bot.id]: [] },
-        selectedBotId: input.background ? s.selectedBotId ?? bot.id : bot.id,
-        collapsedGroups: { ...s.collapsedGroups, [groupId]: false },
-        addBotOpen: input.background ? s.addBotOpen : false
-      }))
+      set((s) => {
+        const nextSelectedId = input.background ? (s.selectedBotId ?? bot.id) : bot.id
+        const switchedSelection = nextSelectedId !== s.selectedBotId
+        const rememberedMap =
+          switchedSelection && s.selectedBotId
+            ? { ...(s.webSessionByBot ?? {}), [s.selectedBotId]: s.webSessionOpen }
+            : (s.webSessionByBot ?? {})
+        return {
+          groups,
+          bots: [...s.bots, bot],
+          accounts: { ...s.accounts, ...created },
+          messages: { ...s.messages, [bot.id]: [] },
+          selectedBotId: nextSelectedId,
+          webSessionOpen: switchedSelection ? Boolean(rememberedMap[nextSelectedId]) : s.webSessionOpen,
+          webSessionByBot: rememberedMap,
+          webSessionTargetUrl: switchedSelection ? null : s.webSessionTargetUrl,
+          collapsedGroups: { ...s.collapsedGroups, [groupId]: false },
+          addBotOpen: input.background ? s.addBotOpen : false
+        }
+      })
 
       const accounts = get().accounts
       const bridge = electronBridge()
-      if (input.platformId === 'meta-muse' && bridge?.muse?.assignProxyPool) {
-        // Hark accounts share the pool: keep their slots, but only Muse gets new ones.
-        const { museIds, harkIds } = poolAccountIds(accounts)
-        void bridge.muse.assignProxyPool(museIds, harkIds).catch(() => undefined)
+      if (PROXY_POOL_PLATFORMS.has(input.platformId) && bridge?.muse?.assignProxyPool) {
+        const { accountIds, keepIds } = proxyPoolArgsForAccounts(accounts, ids)
+        void bridge.muse.assignProxyPool(accountIds, keepIds).catch(() => undefined)
       }
       for (const id of ids) if (accounts[id]?.status === 'offline') void get().connectAccount(id)
       return bot.id
@@ -689,10 +1147,9 @@ export const useBotStore = create<BotHubState>()(
 
       const accounts = get().accounts
       const bridge = electronBridge()
-      if (bot.platformId === 'meta-muse' && bridge?.muse?.assignProxyPool) {
-        // Hark accounts share the pool: keep their slots, but only Muse gets new ones.
-        const { museIds, harkIds } = poolAccountIds(accounts)
-        void bridge.muse.assignProxyPool(museIds, harkIds).catch(() => undefined)
+      if (PROXY_POOL_PLATFORMS.has(bot.platformId) && bridge?.muse?.assignProxyPool) {
+        const { accountIds, keepIds } = proxyPoolArgsForAccounts(accounts, newIds)
+        void bridge.muse.assignProxyPool(accountIds, keepIds).catch(() => undefined)
       }
       for (const id of newIds) if (accounts[id]?.status === 'offline') void get().connectAccount(id)
     },
@@ -714,14 +1171,22 @@ export const useBotStore = create<BotHubState>()(
       const state = get()
       const bot = state.bots.find((b) => b.id === botId)
       if (!bot) return
+      markSessionSelection(botId)
+      transcriptTransitions.delete(botId)
+      pendingHarkSelections.delete(botId)
+      invalidateCueRoster(bot, bot.accountIds)
       const orphaned = bot.accountIds.filter((id) => !state.bots.some((b) => b.id !== botId && b.accountIds.includes(id)))
+      for (const accountId of orphaned) invalidateAccount(accountId)
+      const cleanup = orphaned.flatMap((id) => state.accounts[id] ? [cleanupAccount(state.accounts[id]!)] : [])
       const ordered = state.groups.flatMap((g) => state.bots.filter((b) => b.groupId === g.id))
       const index = ordered.findIndex((b) => b.id === botId)
       const neighbour = ordered[index + 1] ?? ordered[index - 1]
       set((s) => {
         const { [botId]: _messages, ...messages } = s.messages
-        const { [botId]: _typing, ...typing } = s.typing
+        const turn = clearedSession(s, bot)
+        const { [botId]: _sessionError, ...hermesSessionErrors } = s.hermesSessionErrors
         let dismissedGrokAgents = s.dismissedGrokAgents
+        let dismissedDsBotAgents = s.dismissedDsBotAgents
         if (
           bot.platformId === 'grok' &&
           bot.selectedAgentId &&
@@ -736,58 +1201,95 @@ export const useBotStore = create<BotHubState>()(
             }
           }
         }
+        if (
+          bot.platformId === 'ds-bot' &&
+          bot.selectedAgentId &&
+          bot.activeAccountId &&
+          !orphaned.includes(bot.activeAccountId)
+        ) {
+          const prev = s.dismissedDsBotAgents[bot.activeAccountId] ?? []
+          if (!prev.includes(bot.selectedAgentId)) {
+            dismissedDsBotAgents = {
+              ...s.dismissedDsBotAgents,
+              [bot.activeAccountId]: [...prev, bot.selectedAgentId]
+            }
+          }
+        }
         return {
+          ...turn,
           bots: s.bots.filter((b) => b.id !== botId),
           messages,
-          typing,
+          accounts: orphaned.reduce(omitKey<BotAccount>, turn.accounts),
+          activity: orphaned.reduce(omitKey, turn.activity),
+          hermesSessionErrors,
           dismissedGrokAgents,
+          dismissedDsBotAgents,
           selectedBotId: s.selectedBotId === botId ? (neighbour?.id ?? null) : s.selectedBotId
         }
       })
-      for (const accountId of orphaned) {
-        await get().signOutAccount(accountId)
-        set((s) => {
-          const { [accountId]: _removed, ...accounts } = s.accounts
-          return { accounts }
-        })
+      flushWorkspacePersistence()
+      await Promise.all(cleanup)
+      if (bot.platformId === 'gemini') {
+        await Promise.all(orphaned.map((id) => electronBridge()?.gemini?.clearHistory(id)))
       }
     },
 
     sendMessage: async (botId, text, attachments) => {
-      const stateBefore = get()
-      const bot = stateBefore.bots.find((b) => b.id === botId)
+      const bot = get().bots.find((b) => b.id === botId)
       const trimmed = text.trim()
       if (!bot || (!trimmed && !attachments?.length)) return
-      const replyTarget = stateBefore.replyingTo[botId]
+      await deliver(botId, enqueueUserMessage(bot, trimmed, attachments))
+    },
 
-      const message: ChatMessage = {
-        id: createId('msg'),
-        botId,
-        accountId: bot.activeAccountId,
-        ...(bot.selectedAgentId ? { agentId: bot.selectedAgentId } : {}),
-        role: 'user',
-        text: trimmed,
-        createdAt: Date.now(),
-        delivery: 'sending',
-        ...(replyTarget
-          ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote }
-          : {}),
-        attachments: attachments?.length ? attachments : undefined
+    queueMobileMessage: ({ botId, text, clientMessageId, attachments }) => {
+      const state = get()
+      const bot = state.bots.find((b) => b.id === botId)
+      if (!bot) return { ok: false, status: 404, message: 'Bot no longer exists on the desktop' }
+      const trimmed = text.trim()
+      const validAttachments: AttachmentMeta[] = (attachments ?? [])
+        .filter((a) => a && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:'))
+        .map((a, idx) => {
+          const comma = a.dataUrl.indexOf(',')
+          const dataBase64 = comma >= 0 ? a.dataUrl.slice(comma + 1) : a.dataUrl
+          return {
+            id: `${clientMessageId}_att_${idx}`,
+            name: a.name || `attachment_${idx + 1}`,
+            size: a.size ?? Math.round((dataBase64.length * 3) / 4),
+            mimeType: a.mimeType || 'application/octet-stream',
+            dataBase64
+          }
+        })
+      if (!trimmed && validAttachments.length === 0) {
+        return { ok: false, status: 400, message: 'Message text is required' }
       }
-      set((state) => {
-        const { [botId]: _clearedReply, ...restReplies } = state.replyingTo
-        return {
-          replyingTo: restReplies,
-          messages: { ...state.messages, [botId]: [...(state.messages[botId] ?? []), message] }
-        }
-      })
-      await deliver(botId, message.id)
+      const existing = state.messages[botId]?.find((m) => m.id === clientMessageId)
+      if (existing) {
+        return existing.role === 'user' && existing.text === trimmed
+          ? { ok: true, messageId: existing.id }
+          : { ok: false, status: 409, message: 'Message ID is already in use' }
+      }
+      const account = state.accounts[bot.activeAccountId]
+      if (!account || account.status === 'offline' || account.status === 'error') {
+        return { ok: false, status: 409, message: 'Bot account is not connected on the desktop' }
+      }
+      if (!adapterRegistry.has(bot.platformId)) {
+        return { ok: false, status: 503, message: 'Bot platform is unavailable on the desktop' }
+      }
+      const messageId = enqueueUserMessage(
+        bot,
+        trimmed,
+        validAttachments.length > 0 ? validAttachments : undefined,
+        clientMessageId
+      )
+      void deliver(botId, messageId)
+      return { ok: true, messageId }
     },
 
     retryMessage: async (botId, messageId) => {
       const message = get().messages[botId]?.find((m) => m.id === messageId)
+      if (!message || (message.delivery !== 'failed' && message.delivery !== 'no-reply')) return
       // Retrying would silently drop the files (or send an empty message).
-      if (message && hasLostAttachments(message)) {
+      if (hasLostAttachments(message)) {
         // Keep "delivered" messages delivered: looking unsent invites a duplicate.
         updateMessage(botId, messageId, {
           delivery: message.delivery === 'no-reply' ? 'no-reply' : 'failed',
@@ -795,144 +1297,57 @@ export const useBotStore = create<BotHubState>()(
         })
         return
       }
-      updateMessage(botId, messageId, { delivery: 'sending', error: undefined })
-      await deliver(botId, messageId)
+      await deliver(botId, messageId, true)
     },
 
     receiveMessage: (incoming) =>
       set((state) => {
-        const botId = state.bots.some((b) => b.id === incoming.conversationId)
-          ? incoming.conversationId
-          : state.bots.find((b) => b.accountIds.includes(incoming.accountId))?.id
-        if (!botId) return state
+        const targetBot = getEventBot(state.bots, incoming.accountId, incoming.conversationId, incoming.sessionId)
+        if (!targetBot) return state
+        const botId = targetBot.id
         const list = state.messages[botId] ?? []
-        const existingIdx = list.findIndex((m) => m.id === incoming.id)
-        const prevText = existingIdx >= 0 ? list[existingIdx]!.text : ''
-        const incomingText = incoming.text
-        const mergedText =
-          existingIdx < 0
-            ? incomingText
-            : !incomingText
-              ? prevText
-              : isOmittedPlaceholderText(prevText) && !isOmittedPlaceholderText(incomingText)
-                ? incomingText
-                : incomingText.length < prevText.length
-                  ? prevText
-                  : incomingText.startsWith(prevText) || prevText.length === 0
-                    ? incomingText
-                    : incomingText.length > prevText.length
-                      ? incomingText
-                      : prevText
-        const prevWidgets = existingIdx >= 0 ? list[existingIdx]!.widgets : undefined
-        const incomingWidgets = (incoming as { widgets?: ChatMessage['widgets'] }).widgets
-        const prevTools = existingIdx >= 0 ? list[existingIdx]!.tools : undefined
-        const incomingTools = (incoming as { tools?: ChatMessage['tools'] }).tools
-        const prevMedia = existingIdx >= 0 ? list[existingIdx]!.media : undefined
-        const incomingMedia = (incoming as { media?: ChatMessage['media'] }).media
-        const prevRich = existingIdx >= 0 ? list[existingIdx]!.richWidgets : undefined
-        const incomingRich = (incoming as { richWidgets?: ChatMessage['richWidgets'] }).richWidgets
-        const targetBot = state.bots.find((b) => b.id === botId)
-        const message: ChatMessage = {
-          id: incoming.id,
-          botId,
-          accountId: incoming.accountId,
-          ...(targetBot?.selectedAgentId ? { agentId: targetBot.selectedAgentId } : {}),
-          role: 'bot',
-          text: mergedText,
-          createdAt: existingIdx >= 0 ? list[existingIdx]!.createdAt : incoming.createdAt,
-          widgets: incomingWidgets?.length ? incomingWidgets : prevWidgets,
-          tools: incomingTools?.length ? incomingTools : prevTools,
-          media: incomingMedia?.length ? incomingMedia : prevMedia,
-          richWidgets: incomingRich?.length ? incomingRich : prevRich
+        const existingIdx = list.findIndex((m) => m.id === incoming.id && m.accountId === incoming.accountId)
+        const prev = list[existingIdx]
+        const authoritative = Boolean((incoming as { authoritative?: boolean }).authoritative)
+        const message = mergeIncomingReply(prev, incoming, targetBot, authoritative)
+        const liveAccounts = applyAccountLive(state.accounts, incoming.accountId, 'online', ['offline', 'error'])
+        const accounts = applySettleAccountBusy(liveAccounts, state.activity, state.typing, state.bots, incoming.accountId, botId)
+        if (prev && sameChatMessage(prev, message)) {
+          finalizedReplies.add(prev)
+          return accounts === state.accounts ? state : { accounts }
         }
-        const selected = state.selectedBotId === botId
-        const isNew = existingIdx < 0
-        const account = state.accounts[incoming.accountId]
-        const accounts =
-          account && isNew
-            ? {
-                ...state.accounts,
-                [incoming.accountId]: {
-                  ...account,
-                  unread: selected ? 0 : (account.unread ?? 0) + 1
-                }
-              }
-            : state.accounts
-        const nextList =
-          existingIdx >= 0
-            ? list.map((m, i) => (i === existingIdx ? message : m))
-            : clearNoReplyFlag([...list, message])
-        return {
-          messages: { ...state.messages, [botId]: nextList },
-          accounts,
-          bots:
-            selected || !isNew
-              ? state.bots
-              : state.bots.map((b) => (b.id === botId ? { ...b, unread: b.unread + 1 } : b))
-        }
+        finalizedReplies.add(message)
+        const nextList = existingIdx >= 0
+          ? list.map((m, i) => (i === existingIdx ? message : m))
+          : clearNoReplyFlag([...list, message], incoming.accountId)
+        return withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
       }),
 
     applyMessageDelta: (messageId, conversationId, accountId, text, widgets, tools, media, richWidgets) =>
       set((state) => {
-        const botId = state.bots.some((b) => b.id === conversationId)
-          ? conversationId
-          : state.bots.find((b) => b.accountIds.includes(accountId))?.id
-        if (!botId) return state
+        const targetBot = getEventBot(state.bots, accountId, conversationId)
+        if (!targetBot) return state
+        const botId = targetBot.id
         const list = state.messages[botId] ?? []
-        const existingIdx = list.findIndex((m) => m.id === messageId)
+        const existingIdx = list.findIndex((m) => m.id === messageId && m.accountId === accountId)
+        const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
         if (existingIdx >= 0) {
-          const prev = list[existingIdx]!.text
-          // Reconnect/backfill can briefly send a shorter snapshot — never shrink,
-          // unless replacing an omitted-body placeholder with hydrated real text.
-          const next =
-            !text
-              ? prev
-              : isOmittedPlaceholderText(prev) && !isOmittedPlaceholderText(text)
-                ? text
-                : text.length < prev.length
-                  ? prev
-                  : text.startsWith(prev) || prev.length === 0
-                    ? text
-                    : text.length > prev.length
-                      ? text
-                      : prev
           const prevMsg = list[existingIdx]!
-          const nextWidgets = widgets?.length ? widgets : prevMsg.widgets
-          const nextTools = tools?.length ? tools : prevMsg.tools
-          const nextMedia = media?.length ? media : prevMediaMerge(prevMsg.media, media)
-          const nextRich = richWidgets?.length ? richWidgets : prevMsg.richWidgets
-          if (
-            next === prev &&
-            nextWidgets === prevMsg.widgets &&
-            nextTools === prevMsg.tools &&
-            nextMedia === prevMsg.media &&
-            nextRich === prevMsg.richWidgets
-          )
-            return state
-          return {
-            messages: {
-              ...state.messages,
-              [botId]: list.map((m, i) =>
-                i === existingIdx
-                  ? {
-                      ...m,
-                      text: next,
-                      widgets: nextWidgets,
-                      tools: nextTools,
-                      media: nextMedia,
-                      richWidgets: nextRich
-                    }
-                  : m
-              )
-            }
+          const finalized = finalizedReplies.has(prevMsg)
+          const message = mergeReplyDelta(prevMsg, { text, widgets, tools, media, richWidgets }, finalized)
+          if (message === prevMsg) {
+            return liveAccounts === state.accounts ? state : { accounts: liveAccounts }
           }
+          if (finalized) finalizedReplies.add(message)
+          const updated = list.slice()
+          updated[existingIdx] = message
+          return { accounts: liveAccounts, messages: { ...state.messages, [botId]: updated } }
         }
-        const targetBot = state.bots.find((b) => b.id === botId)
         const message: ChatMessage = {
           id: messageId,
           botId,
           accountId,
-          ...(targetBot?.selectedAgentId ? { agentId: targetBot.selectedAgentId } : {}),
+          ...(targetBot.selectedAgentId ? { agentId: targetBot.selectedAgentId } : {}),
           role: 'bot',
           text,
           createdAt: Date.now(),
@@ -941,40 +1356,87 @@ export const useBotStore = create<BotHubState>()(
           media: media?.length ? media : undefined,
           richWidgets: richWidgets?.length ? richWidgets : undefined
         }
-        return { messages: { ...state.messages, [botId]: clearNoReplyFlag([...list, message]) } }
+        return withIncomingReply(state, targetBot, clearNoReplyFlag([...list, message], accountId), true, liveAccounts)
       }),
 
     setTyping: (botIdOrAccountId, isTyping) =>
       set((state) => {
-        const botId = state.bots.some((b) => b.id === botIdOrAccountId)
-          ? botIdOrAccountId
-          : state.bots.find((b) => b.accountIds.includes(botIdOrAccountId))?.id ?? botIdOrAccountId
-        if ((state.typing[botId] === true) === isTyping) return state
-        const typing = { ...state.typing }
-        if (isTyping) typing[botId] = true
-        else delete typing[botId]
-        return { typing }
+        const matchedBot = state.bots.find((b) => b.id === botIdOrAccountId) ??
+          getEventBot(state.bots, botIdOrAccountId)
+        if (!matchedBot) return state
+        const { id: botId, activeAccountId: accId } = matchedBot
+        const typingUnchanged = (state.typing[botId] === true) === isTyping
+        const typing = typingUnchanged ? state.typing : { ...state.typing }
+        if (!typingUnchanged) {
+          if (isTyping) typing[botId] = true
+          else delete typing[botId]
+        }
+        const accounts = isTyping
+          ? applyAccountLive(state.accounts, accId, 'busy', ['offline', 'error'])
+          : applySettleAccountBusy(state.accounts, state.activity, typing, state.bots, accId, botId)
+        if (typingUnchanged && accounts === state.accounts) return state
+        return {
+          ...(typingUnchanged ? {} : { typing }),
+          ...(accounts === state.accounts ? {} : { accounts })
+        }
+      }),
+
+    finishReply: (botId, stalled = false) =>
+      set((state) => {
+        const bot = state.bots.find((b) => b.id === botId)
+        if (!bot) return state
+        const turn = clearedTurn(state, bot)
+        const list = state.messages[botId]
+        const messages = stalled && list ? markStalledReply(list, bot.activeAccountId) : list
+        if (messages === list && turn.typing === state.typing &&
+            turn.activity === state.activity && turn.accounts === state.accounts) return state
+        return {
+          ...turn,
+          ...(messages && messages !== list ? { messages: { ...state.messages, [botId]: messages } } : {})
+        }
       }),
 
     setActivity: (accountId, activity) =>
       set((state) => {
         if (!activity || !activity.busy || activity.code === 'idle') {
-          if (!(accountId in state.activity)) return state
-          const { [accountId]: _removed, ...rest } = state.activity
-          return { activity: rest }
+          const hadActivity = accountId in state.activity
+          let nextActivity = state.activity
+          if (hadActivity) {
+            const { [accountId]: _removed, ...rest } = state.activity
+            nextActivity = rest
+          }
+          const nextAccounts = applySettleAccountBusy(
+            state.accounts,
+            nextActivity,
+            state.typing,
+            state.bots,
+            accountId
+          )
+          if (!hadActivity && nextAccounts === state.accounts) return state
+          return {
+            ...(hadActivity ? { activity: nextActivity } : {}),
+            ...(nextAccounts === state.accounts ? {} : { accounts: nextAccounts })
+          }
         }
         const prev = state.activity[accountId]
-        if (
+        const activityUnchanged = Boolean(
           prev &&
-          prev.code === activity.code &&
-          prev.text === activity.text &&
-          prev.emoji === activity.emoji &&
-          prev.busy === activity.busy &&
-          prev.subagents === activity.subagents
-        ) {
-          return state
+            prev.code === activity.code &&
+            prev.text === activity.text &&
+            prev.emoji === activity.emoji &&
+            prev.busy === activity.busy &&
+            prev.subagents === activity.subagents &&
+            prev.ctaLabel === activity.ctaLabel
+        )
+        const nextActivity = activityUnchanged
+          ? state.activity
+          : { ...state.activity, [accountId]: activity }
+        const nextAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
+        if (activityUnchanged && nextAccounts === state.accounts) return state
+        return {
+          ...(activityUnchanged ? {} : { activity: nextActivity }),
+          ...(nextAccounts === state.accounts ? {} : { accounts: nextAccounts })
         }
-        return { activity: { ...state.activity, [accountId]: activity } }
       }),
 
     setMessageWidgets: (botId, messageId, widgets) =>
@@ -1060,6 +1522,7 @@ export const useBotStore = create<BotHubState>()(
           optionIndex
         })
         updateMessage(botId, optId, { delivery: 'sent', error: undefined })
+        ensureAccountLive(bot.activeAccountId, 'online', { onlyFrom: ['offline', 'error'] })
       } catch (error) {
         // Unlock the chips so the user can pick again; keep the reason visible.
         markChosen(undefined)
@@ -1070,217 +1533,227 @@ export const useBotStore = create<BotHubState>()(
     cancelGeneration: async (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot) return
-      get().setTyping(botId, false)
-      get().setActivity(bot.activeAccountId, null)
-      get().setAccountStatus(bot.activeAccountId, 'online')
-      const bridge = electronBridge()
-      if (bot.platformId === 'meta-muse' && bridge?.muse?.cancelChat) {
-        await bridge.muse.cancelChat(bot.activeAccountId, bot.activeSessionId)
-      } else if (bot.platformId === 'grok' && bot.selectedAgentId && bridge?.grok?.rpc) {
-        await bridge.grok
-          .rpc({
-            accountId: bot.activeAccountId,
-            op: 'call',
-            method: 'InterruptGrokBotAgentRun',
-            params: {
-              agent_id: bot.selectedAgentId,
-              reason: 'user_interrupt',
-              ...(bot.activeSessionId ? { session_id: bot.activeSessionId } : {})
-            }
-          })
-          .catch(() => undefined)
-      } else if (bot.platformId === 'hark' && bridge?.hark?.rpc) {
-        await Promise.all([
-          bridge.hark
-            .rpc({
-              accountId: bot.activeAccountId,
-              op: 'call',
-              method: 'POST',
-              path: '/messages/pause-agent',
-              body: bot.activeSessionId ? { conversationId: bot.activeSessionId } : {}
-            })
-            .catch(() => undefined),
-          bridge.hark
-            .rpc({
-              accountId: bot.activeAccountId,
-              op: 'call',
-              method: 'POST',
-              path: '/messages/stop-tool',
-              body: bot.activeSessionId ? { conversationId: bot.activeSessionId } : {}
-            })
-            .catch(() => undefined)
-        ])
-      } else if (bot.platformId === 'dot' && bridge?.dot?.rpc) {
-        await bridge.dot
-          .rpc({
-            accountId: bot.activeAccountId,
-            op: 'cancelTurn'
-          })
-          .catch(() => undefined)
-      } else if (bot.platformId === 'hermes' && bridge?.hermes?.rpc) {
-        await bridge.hermes
-          .rpc({
-            accountId: bot.activeAccountId,
-            op: 'stopRun'
-          })
-          .catch(() => undefined)
-      } else if (bot.platformId === 'antigravity' && bridge?.antigravity?.cancelRun) {
-        await bridge.antigravity.cancelRun(bot.activeAccountId).catch(() => undefined)
+      const selection = sessionSelections.get(botId)
+      get().finishReply(botId)
+      setChatActionError(botId)
+      try {
+        await cancelPlatformTurn(bot)
+      } catch (error) {
+        if (isCurrentSession(bot, selection)) setChatActionError(botId, errorMessage(error))
       }
     },
 
     switchMuseSession: async (botId, sessionId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'meta-muse') return
-      patchBot(botId, () => ({ activeSessionId: sessionId }))
-      const bridge = electronBridge()
-      if (!bridge?.muse?.loadSessionHistory) return
-      const rows = await bridge.muse.loadSessionHistory(bot.activeAccountId, sessionId)
-      const hydrated: ChatMessage[] = rows.map((r) => ({
-        id: r.id,
-        botId,
-        accountId: bot.activeAccountId,
-        role: r.role,
-        text: r.text,
-        createdAt: r.createdAt,
-        delivery: r.role === 'user' ? 'sent' : undefined,
-        widgets: r.widgets,
-        richWidgets: r.richWidgets,
-        tools: r.tools,
-        media: r.media
-      }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: hydrated }
-      }))
+      const muse = electronBridge()?.muse
+      const { selection, before, target } = beginHistorySelection(bot, sessionId)
+      if (!muse?.loadSessionHistory) return
+      const rows = await muse.loadSessionHistory(bot.activeAccountId, sessionId)
+        .catch((error) => reportHistoryError(target, selection, error))
+      if (!rows) return
+      if (!isCurrentSession(target, selection)) return
+      commitHistory(target, selection, before, museHistory(rows, botId, bot.activeAccountId))
     },
 
     startNewMuseSession: async (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'meta-muse') return
+      const selection = markSessionSelection(botId)
       const bridge = electronBridge()
-      let newSessionId: string | undefined
-      if (bridge?.muse?.startSession) {
-        try {
-          const res = await bridge.muse.startSession(bot.activeAccountId)
-          if (res.sessionId) newSessionId = res.sessionId
-        } catch {
-          /* ignore */
+      setChatActionError(botId)
+      try {
+        if (!bridge?.muse?.startSession) throw new Error(t('Muse connection unavailable'))
+        const res = await bridge.muse.startSession(bot.activeAccountId)
+        const id = res?.sessionId
+        if (typeof id !== 'string' || !id.trim()) throw new Error(t('Muse returned no session ID'))
+        if (isCurrentSession(bot, selection)) setFreshSession(bot, id.trim())
+      } catch (error) {
+        if (isCurrentSession(bot, selection)) {
+          setChatActionError(botId, t('Could not start a new conversation. {reason}', { reason: errorMessage(error) }))
         }
       }
-      patchBot(botId, () => ({ activeSessionId: newSessionId }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: [] }
+    },
+
+    startNewGrokSession: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (bot?.platformId !== 'grok' || !bot.selectedAgentId) return
+      const grok = electronBridge()?.grok
+      if (!grok?.rpc) throw new Error(t('Grok connection unavailable'))
+      const selection = markSessionSelection(botId)
+      let result
+      try {
+        result = await grok.rpc({
+          accountId: bot.activeAccountId,
+          op: 'call',
+          method: 'StartFreshGrokBotConversation',
+          params: { agent_id: bot.selectedAgentId }
+        })
+      } catch (error) {
+        if (isCurrentSession(bot, selection)) throw error
+        return
+      }
+      if (!isCurrentSession(bot, selection)) return
+      if (!result.ok) throw new Error(result.message)
+      setFreshSession(bot, undefined)
+      get().setSelectedAgent(botId, bot.selectedAgentId)
+    },
+
+    applyHarkHistory: (botId, accountId, sessionId, messages) => set((s) => {
+      const bot = s.bots.find((b) => b.id === botId)
+      if (bot?.activeAccountId !== accountId || bot.activeSessionId !== sessionId) return s
+      const hydrated = harkHistory({ messages }, botId, accountId)
+      return {
+        accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error']),
+        messages: { ...s.messages, [botId]: mergeHydratedMessages(s.messages[botId] ?? [], hydrated) }
+      }
+    }),
+
+    switchHarkSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (bot?.platformId !== 'hark') return
+      const selection = markSessionSelection(botId)
+      pendingHarkSelections.set(botId, selection)
+      try {
+        await loadHarkSession(bot, sessionId, selection)
+      } finally {
+        if (pendingHarkSelections.get(botId) === selection) pendingHarkSelections.delete(botId)
+      }
+    },
+
+    startNewHarkSession: async (botId, title) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (bot?.platformId !== 'hark') return undefined
+      const selection = markSessionSelection(botId)
+      pendingHarkSelections.set(botId, selection)
+      try {
+        const result = await electronBridge()?.hark?.rpc({ accountId: bot.activeAccountId, op: 'createConversation', title })
+        if (!isCurrentSession(bot, selection)) return undefined
+        if (!result?.ok) throw new Error(result?.message ?? 'Hark unavailable')
+        const conversationId = (result.data as { conversationId?: string } | null)?.conversationId
+        if (typeof conversationId !== 'string' || !conversationId.trim()) throw new Error('Hark returned no conversation ID')
+        setFreshSession(bot, conversationId)
+        return conversationId
+      } finally {
+        if (pendingHarkSelections.get(botId) === selection) pendingHarkSelections.delete(botId)
+      }
+    },
+
+    switchGeminiSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.gemini
+      if (!bot || bot.platformId !== 'gemini' || !api) return
+      const selection = markSessionSelection(botId)
+      const history = await api.getHistory(bot.activeAccountId, sessionId)
+      if (!isCurrentSession(bot, selection)) return
+      const transition = beginHistorySelection(bot, sessionId)
+      const messages = history.map(({ thought, ...message }) => ({
+        ...message, botId, accountId: bot.activeAccountId,
+        delivery: message.role === 'user' ? 'sent' as const : undefined, tools: thoughtTools(message.id, thought)
       }))
+      if (bot.activeSessionId === sessionId) {
+        commitHistory(transition.target, transition.selection, transition.before, messages)
+      } else {
+        // Selection is atomic with hydration. No pending or failed rows from the old session carry over.
+        transcriptTransitions.delete(botId)
+        set((state) => ({ messages: { ...state.messages, [botId]: messages } }))
+      }
+    },
+
+    startNewGeminiSession: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.gemini
+      if (!bot || bot.platformId !== 'gemini' || !api) return
+      const selection = markSessionSelection(botId)
+      const session = await api.createSession(bot.activeAccountId)
+      if (isCurrentSession(bot, selection)) setFreshSession(bot, session.id)
+      else await api.deleteSession(bot.activeAccountId, session.id)
+    },
+
+    deleteGeminiSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.gemini
+      if (!bot || bot.platformId !== 'gemini' || !api) return
+      await api.deleteSession(bot.activeAccountId, sessionId)
+      const current = get().bots.find((b) => b.id === botId)
+      if (current?.activeAccountId === bot.activeAccountId && current.activeSessionId === sessionId) {
+        markSessionSelection(botId)
+        setFreshSession(current, undefined)
+      }
     },
 
     switchHermesSession: async (botId, sessionId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'hermes') return
-      patchBot(botId, () => ({ activeSessionId: sessionId }))
-      const bridge = electronBridge()
-      if (!bridge?.hermes?.rpc) return
-      const res = await bridge.hermes.rpc({
+      setHermesSessionError(botId)
+      const hermes = electronBridge()?.hermes
+      const { selection, before, target } = beginHistorySelection(bot, sessionId)
+      if (!hermes?.rpc) return
+      const res = await hermes.rpc({
         accountId: bot.activeAccountId,
         op: 'getSessionMessages',
         sessionId
-      })
-      if (!res.ok || !Array.isArray(res.data)) return
-      const rows = res.data as Array<{
-        id: string
-        role: 'user' | 'assistant'
-        text: string
-        createdAt: number
-        tools?: import('@/types').ChatToolCall[]
-        media?: import('@/types').ChatMediaPart[]
-      }>
-      const hydrated: ChatMessage[] = rows.map((r) => ({
-        id: r.id,
-        botId,
-        accountId: bot.activeAccountId,
-        role: r.role === 'user' ? 'user' : 'bot',
-        text: r.text,
-        createdAt: r.createdAt,
-        delivery: r.role === 'user' ? 'sent' : undefined,
-        ...(r.tools?.length ? { tools: r.tools } : {}),
-        ...(r.media?.length ? { media: r.media } : {})
-      }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: hydrated }
-      }))
+      }).catch((error) => reportHistoryError(target, selection, error))
+      if (!res) return
+      if (!isCurrentSession(target, selection)) return
+      if (!res.ok) return
+      const hydrated = hermesHistory(res.data, botId, bot.activeAccountId)
+      if (hydrated) commitHistory(target, selection, before, hydrated)
     },
 
     startNewHermesSession: async (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
-      if (!bot || bot.platformId !== 'hermes') return
+      if (!bot || bot.platformId !== 'hermes') return false
+      const selection = markSessionSelection(botId)
+      setHermesSessionError(botId)
       const bridge = electronBridge()
-      let newSessionId: string | undefined
-      if (bridge?.hermes?.rpc) {
-        try {
-          const res = await bridge.hermes.rpc({
-            accountId: bot.activeAccountId,
-            op: 'createSession',
-            title: bot.name
-          })
-          if (res.ok && res.data && typeof res.data === 'object') {
-            const id = (res.data as { id?: string }).id
-            if (typeof id === 'string' && id) newSessionId = id
-          }
-        } catch {
-          /* ignore — adapter creates session lazily on first message if unsupported */
+      try {
+        if (!bridge?.hermes?.rpc) throw new Error(t('Hermes connection unavailable'))
+        const res = await bridge.hermes.rpc({
+          accountId: bot.activeAccountId,
+          op: 'createSession',
+          title: bot.name
+        })
+        if (!isCurrentSession(bot, selection)) return false
+        if (!res.ok) {
+          if (![404, 405, 501].includes(res.status)) throw new Error(res.message)
+          // Legacy gateways identify a conversation by X-Hermes-Session-Key.
+          setFreshSession(bot, undefined, createId('hermes'))
+          return true
         }
+        const id = (res.data as { id?: unknown } | null)?.id
+        if (typeof id !== 'string' || !id.trim()) throw new Error(t('Hermes returned no session ID'))
+        setFreshSession(bot, id.trim(), createId('hermes'))
+        return true
+      } catch (error) {
+        if (isCurrentSession(bot, selection)) setHermesSessionError(botId, errorMessage(error))
+        return false
       }
-      patchBot(botId, () => ({ activeSessionId: newSessionId }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: [] }
-      }))
     },
 
     switchAntigravitySession: async (botId, sessionId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'antigravity') return
-      patchBot(botId, () => ({ activeSessionId: sessionId }))
-      const bridge = electronBridge()
-      if (!bridge?.antigravity?.rpc) return
-      const res = await bridge.antigravity.rpc({
+      const antigravity = electronBridge()?.antigravity
+      const { selection, before, target } = beginHistorySelection(bot, sessionId)
+      if (!antigravity?.rpc) return
+      const res = await antigravity.rpc({
         accountId: bot.activeAccountId,
         action: 'getConversation',
         conversationId: sessionId
-      })
-      if (!res.ok || !res.data || typeof res.data !== 'object') return
-      const rows = (
-        res.data as {
-          messages?: Array<{
-            id: string
-            role: 'user' | 'assistant'
-            text: string
-            createdAt: number
-            tools?: import('@/types').ChatToolCall[]
-          }>
-        }
-      ).messages
-      if (!Array.isArray(rows)) return
-      const hydrated: ChatMessage[] = rows.map((r) => ({
-        id: r.id,
-        botId,
-        accountId: bot.activeAccountId,
-        role: r.role === 'user' ? 'user' : 'bot',
-        text: r.text,
-        createdAt: r.createdAt,
-        delivery: r.role === 'user' ? 'sent' : undefined,
-        ...(r.tools?.length ? { tools: r.tools } : {})
-      }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: hydrated }
-      }))
+      }).catch((error) => reportHistoryError(target, selection, error))
+      if (!res) return
+      if (!isCurrentSession(target, selection)) return
+      if (!res.ok) return
+      const hydrated = antigravityHistory(res.data, botId, bot.activeAccountId)
+      if (hydrated) commitHistory(target, selection, before, hydrated)
     },
 
     startNewAntigravitySession: (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'antigravity') return
-      patchBot(botId, () => ({ activeSessionId: undefined }))
-      set((s) => ({
-        messages: { ...s.messages, [botId]: [] }
-      }))
+      markSessionSelection(botId)
+      setFreshSession(bot, undefined)
     },
 
     updateNotes: (botId, notes) => patchBot(botId, () => ({ notes })),
@@ -1296,33 +1769,45 @@ export const useBotStore = create<BotHubState>()(
     removeMemory: (botId, memoryId) =>
       patchBot(botId, (bot) => ({ memory: bot.memory.filter((m) => m.id !== memoryId) })),
 
-    removeAccountFromBot: (botId, accountId) =>
-      patchBot(botId, (bot) => {
-        // A bot always keeps at least one account.
-        if (bot.accountIds.length <= 1 || !bot.accountIds.includes(accountId)) return {}
-        const accountIds = bot.accountIds.filter((id) => id !== accountId)
-        return {
-          accountIds,
-          activeAccountId: bot.activeAccountId === accountId ? accountIds[0]! : bot.activeAccountId
-        }
-      }),
+    removeAccountFromBot: (botId, accountId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot || bot.accountIds.length <= 1 || !bot.accountIds.includes(accountId)) return
+      if (bot.activeAccountId === accountId) {
+        const replacement = bot.accountIds.find((id) => id !== accountId)!
+        get().setActiveAccount(botId, replacement)
+      }
+      invalidateCueRoster(bot, [accountId])
+      patchBot(botId, (b) => ({ accountIds: b.accountIds.filter((id) => id !== accountId) }))
+    },
 
     setActiveAccount: (botId, accountId) => {
       set((state) => {
-        if (!state.bots.some((b) => b.id === botId && b.accountIds.includes(accountId))) return state
-        const account = state.accounts[accountId]
+        const bot = state.bots.find((b) => b.id === botId && b.accountIds.includes(accountId))
+        if (!bot) return state
+        const changed = bot.activeAccountId !== accountId
+        if (changed) {
+          markSessionSelection(botId)
+          transcriptTransitions.delete(botId)
+        }
+        const turn = changed ? clearedSession(state, bot) : undefined
+        const accounts = turn?.accounts ?? state.accounts
+        const account = accounts[accountId]
+        const resetSession = changed && (bot.platformId === 'gemini' || bot.platformId === 'hark' || bot.platformId === 'cue')
         return {
-          bots: state.bots.map((b) =>
-            b.id === botId && b.accountIds.includes(accountId) ? { ...b, activeAccountId: accountId } : b
-          ),
-          accounts: account
-            ? { ...state.accounts, [accountId]: { ...account, unread: 0 } }
-            : state.accounts
+          ...turn,
+          ...(resetSession ? { messages: { ...state.messages, [botId]: [] } } : {}),
+          ...(changed ? { bots: state.bots.map((b) => b.id === botId
+            ? { ...b, activeAccountId: accountId, ...(resetSession ? { activeSessionId: undefined } : {}) }
+            : b) } : {}),
+          accounts: account?.unread ? { ...accounts, [accountId]: { ...account, unread: 0 } } : accounts
         }
       })
       const acc = get().accounts[accountId]
       if (acc && acc.status === 'offline') {
         void get().connectAccount(accountId)
+      } else if (acc?.platformId === 'cue') {
+        const bot = get().bots.find((b) => b.id === botId && b.activeAccountId === accountId)
+        if (bot) void hydrateCueHistoryForBot(accountId, bot)
       }
     },
 
@@ -1330,7 +1815,9 @@ export const useBotStore = create<BotHubState>()(
       const trimmed = agentId.trim()
       if (!trimmed) return
       const botBefore = get().bots.find((b) => b.id === botId)
-      const adapterBefore = botBefore ? adapterRegistry.get(botBefore.platformId) : undefined
+      if (!botBefore) return
+      const selection = markSessionSelection(botId)
+      const adapterBefore = adapterRegistry.get(botBefore.platformId)
       const grokAdapter = adapterBefore as
         | {
             listCachedAgents?: (accId: string) => Array<{
@@ -1342,23 +1829,28 @@ export const useBotStore = create<BotHubState>()(
             bindConversationAgent?: (c: string, a: string, accId?: string) => void
           }
         | undefined
-      const matchedAgent = botBefore
-        ? grokAdapter?.listCachedAgents?.(botBefore.activeAccountId)?.find((a) => a.id === trimmed)
-        : undefined
-      const prevAgentId = botBefore?.selectedAgentId
-      patchBot(botId, (b) => ({
+      const matchedAgent = grokAdapter?.listCachedAgents?.(botBefore.activeAccountId)?.find((a) => a.id === trimmed)
+      const prevAgentId = botBefore.selectedAgentId
+      const changed = prevAgentId !== trimmed
+      if (changed) transcriptTransitions.delete(botId)
+      const nextBot = {
+        ...botBefore,
         selectedAgentId: trimmed,
+        ...(prevAgentId && changed ? { activeSessionId: undefined } : {}),
         ...(matchedAgent?.avatarShape ? { avatarShape: matchedAgent.avatarShape } : {}),
         ...(matchedAgent?.avatarColor ? { avatarColor: matchedAgent.avatarColor } : {}),
-        ...(b.name === 'Grok Bot' && matchedAgent?.name ? { name: matchedAgent.name } : {})
-      }))
-      // Switching to a different agent clears the old agent's bubbles immediately
-      if (prevAgentId && prevAgentId !== trimmed) {
+        ...(botBefore.name === 'Grok Bot' && matchedAgent?.name ? { name: matchedAgent.name } : {})
+      }
+      if (!shallow(botBefore, nextBot)) {
         set((s) => ({
-          messages: {
-            ...s.messages,
-            [botId]: (s.messages[botId] ?? []).filter((m) => m.agentId === trimmed)
-          }
+          ...(changed ? clearedSession(s, botBefore) : {}),
+          bots: s.bots.map((b) => b.id === botId ? nextBot : b),
+          ...(prevAgentId && changed ? {
+            messages: {
+              ...s.messages,
+              [botId]: (s.messages[botId] ?? []).filter((m) => m.accountId === botBefore.activeAccountId && m.agentId === trimmed)
+            }
+          } : {})
         }))
       }
       try {
@@ -1376,51 +1868,44 @@ export const useBotStore = create<BotHubState>()(
               limit: 60
             })
             .then((res) => {
-              // Guard against stale response if user switched agents again before RPC resolved
-              const latestBot = get().bots.find((b) => b.id === botId)
-              if (!latestBot || latestBot.selectedAgentId !== trimmed) return
-              if (!res.ok || !res.data || typeof res.data !== 'object') return
-              const root = res.data as Record<string, unknown>
-              // Prefer pre-decoded, chronological `hydrated` array with presigned media URLs from main
-              if (Array.isArray(root['hydrated'])) {
-                const hydrated: ChatMessage[] = (
-                  root['hydrated'] as Array<Record<string, unknown>>
-                ).map((item, idx) => ({
-                  id: String(item['id'] ?? `grok_h_${idx}`),
-                  botId,
-                  accountId: bot.activeAccountId,
-                  agentId: trimmed,
-                  role: item['role'] === 'user' ? 'user' : 'bot',
-                  text: String(item['text'] ?? ''),
-                  createdAt: Number(item['createdAt'] ?? Date.now()) || Date.now(),
-                  delivery: item['role'] === 'user' ? 'sent' : undefined,
-                  ...(Array.isArray(item['widgets'])
-                    ? { widgets: item['widgets'] as ChatMessage['widgets'] }
-                    : {}),
-                  ...(Array.isArray(item['richWidgets'])
-                    ? { richWidgets: item['richWidgets'] as ChatMessage['richWidgets'] }
-                    : {}),
-                  ...(Array.isArray(item['media'])
-                    ? { media: item['media'] as ChatMessage['media'] }
-                    : {}),
-                  ...(Array.isArray(item['tools'])
-                    ? { tools: item['tools'] as ChatMessage['tools'] }
-                    : {})
-                }))
-                set((s) => ({
-                  messages: {
-                    ...s.messages,
-                    [botId]:
-                      hydrated.length === 0
-                        ? (s.messages[botId] ?? []).filter(
-                            (m) => !m.agentId || m.agentId === trimmed
-                          )
-                        : prevAgentId && prevAgentId !== trimmed
-                          ? hydrated
-                          : mergeHydratedMessages(s.messages[botId] ?? [], hydrated)
-                  }
-                }))
-              }
+              if (!isCurrentSession(bot, selection)) return
+              if (!res.ok) return
+              const hydrated = grokHistory(res.data, botId, bot.activeAccountId, trimmed)
+              if (!hydrated) return
+              set((s) => ({
+                accounts: applyAccountLive(s.accounts, bot.activeAccountId, 'online', ['offline', 'error']),
+                messages: {
+                  ...s.messages,
+                  [botId]: hydrated.length === 0
+                    ? (s.messages[botId] ?? []).filter((m) => !m.agentId || m.agentId === trimmed)
+                    : mergeHydratedMessages(s.messages[botId] ?? [], hydrated)
+                }
+              }))
+            })
+            .catch(() => undefined)
+        } else if (bot.platformId === 'cue' && bridge?.cue?.rpc) {
+          void hydrateCueHistoryForBot(bot.activeAccountId, bot)
+        } else if (bot.platformId === 'ds-bot' && bridge?.dsBot?.rpc) {
+          void bridge.dsBot
+            .rpc({
+              accountId: bot.activeAccountId,
+              op: 'getHistory',
+              agentId: trimmed
+            })
+            .then((res) => {
+              if (!isCurrentSession(bot, selection)) return
+              if (!res.ok) return
+              const hydrated = dsBotHistory(res.data, botId, bot.activeAccountId, trimmed)
+              if (!hydrated) return
+              set((s) => ({
+                accounts: applyAccountLive(s.accounts, bot.activeAccountId, 'online', ['offline', 'error']),
+                messages: {
+                  ...s.messages,
+                  [botId]: hydrated.length === 0
+                    ? (s.messages[botId] ?? []).filter((m) => !m.agentId || m.agentId === trimmed)
+                    : mergeHydratedMessages(s.messages[botId] ?? [], hydrated)
+                }
+              }))
             })
             .catch(() => undefined)
         }
@@ -1437,52 +1922,26 @@ export const useBotStore = create<BotHubState>()(
 
     signOutAccount: async (accountId) => {
       const account = get().accounts[accountId]
-      if (!account || account.pending) return
-      patchAccount(accountId, { pending: true })
-      try {
-        const bridge = electronBridge()
-        if (account.platformId === 'meta-muse' && bridge?.muse?.signOut) {
-          await bridge.muse.signOut(accountId)
-        } else if (account.platformId === 'grok' && bridge?.grok?.clearAuth) {
-          await bridge.grok.clearAuth(accountId)
-          await bridge.webViews?.clearPartition?.(accountId)
-          const adapter = adapterRegistry.get('grok') as { clearAuth?: (id: string) => void }
-          adapter?.clearAuth?.(accountId)
-        } else if (account.platformId === 'dot' && bridge?.dot?.clearAuth) {
-          await bridge.dot.clearAuth(accountId)
-          await bridge.webViews?.clearPartition?.(accountId)
-        } else if (account.platformId === 'hark' && bridge?.hark?.clearAuth) {
-          await bridge.hark.clearAuth(accountId)
-          await bridge.webViews?.clearPartition?.(accountId)
-        } else if (account.platformId === 'hermes' && bridge?.hermes?.clearAuth) {
-          await bridge.hermes.clearAuth(accountId)
-        } else if (account.platformId === 'antigravity' && bridge?.antigravity?.clearAuth) {
-          await bridge.antigravity.clearAuth(accountId)
-          await bridge.webViews?.clearPartition?.(accountId)
-        } else if (bridge?.webViews?.clearPartition) {
-          await bridge.webViews.clearPartition(accountId)
-        }
-        const adapter = adapterRegistry.get(account.platformId)
-        try {
-          await adapter?.disconnect(accountId)
-        } catch {
-          /* ignore */
-        }
-        patchAccount(accountId, { status: 'offline', statusDetail: 'Signed out', unread: 0 })
-      } catch (error) {
-        patchAccount(accountId, { statusDetail: errorMessage(error) })
-      } finally {
-        patchAccount(accountId, { pending: false })
-      }
+      if (!account) return
+      invalidateAccount(accountId)
+      await cleanupAccount(account)
     },
 
     removeAndClearAccount: async (botId, accountId) => {
-      await get().signOutAccount(accountId)
       get().removeAccountFromBot(botId, accountId)
-      set((state) => {
-        const { [accountId]: _removed, ...rest } = state.accounts
-        return { accounts: rest }
-      })
+      if (get().bots.some((b) => b.accountIds.includes(accountId))) return
+      await get().removeOrphanedAccount(accountId)
+    },
+
+    removeOrphanedAccount: async (accountId) => {
+      const account = get().accounts[accountId]
+      if (!account || get().bots.some((b) => b.accountIds.includes(accountId))) return
+      invalidateAccount(accountId)
+      const cleanup = cleanupAccount(account)
+      set((state) => ({ accounts: omitKey(state.accounts, accountId), activity: omitKey(state.activity, accountId) }))
+      flushWorkspacePersistence()
+      await cleanup
+      if (account.platformId === 'gemini') await electronBridge()?.gemini?.clearHistory(accountId)
     },
 
     setAccountStatus: (accountId, status, detail) => patchAccount(accountId, { status, statusDetail: detail }),
@@ -1490,117 +1949,59 @@ export const useBotStore = create<BotHubState>()(
     connectAccount: async (accountId) => {
       const account = get().accounts[accountId]
       const adapter = account && adapterRegistry.get(account.platformId)
-      if (!account || !adapter || account.pending) return
-      patchAccount(accountId, { pending: true })
+      if (!account || !adapter || account.pending || credentialCleanup ||
+          accountCleanup.has(accountId) || accountConnections.has(accountId)) return
+      const isCurrent = watchAccount(accountId)
+      const connection: { transport?: Promise<ConnectionStatus> } = {}
+      accountConnections.set(accountId, connection)
+      patchAccount(accountId, { pending: true, statusDetail: account.platformId === 'hark' ? '正在验证 Hark 会话…' : account.statusDetail })
       try {
-        const status = await adapter.connect(accountId)
-        patchAccount(accountId, { status, statusDetail: undefined })
-        if (account.platformId === 'hark' && status === 'online') {
+        if (!isCurrent()) return
+        connection.transport = adapter.connect(accountId)
+        const status = await connection.transport
+        if (!isCurrent()) return
+        const isLive = status === 'online' || status === 'busy' || status === 'attention'
+        patchAccount(accountId, {
+          status,
+          statusDetail: isLive ? undefined : get().accounts[accountId]?.statusDetail
+        })
+        if (account.platformId === 'hark' && isLive) {
           const bridge = electronBridge()
-          const ownerBot = get().bots.find((b) => b.accountIds.includes(accountId))
-          if (ownerBot && bridge?.hark?.rpc) {
-            void bridge.hark
-              .rpc({ accountId, op: 'mainConversation' })
-              .then((res) => {
-                if (!res.ok || !res.data || typeof res.data !== 'object') return
-                const d = res.data as {
-                  conversationId?: string
-                  messages?: Array<{
-                    id: string
-                    role: string
-                    content: string
-                    thought?: string | null
-                    narration?: string | null
-                    createdAt?: string | number | null
-                    toolCalls?: Array<{ dispatchId: string; name: string; status: string; url?: string }>
-                    actions?: Array<{ kind: string; connector?: string; label: string }>
-                    media?: ChatMessage['media']
-                    richWidgets?: ChatMessage['richWidgets']
-                  }>
-                }
-                if (d.conversationId) {
-                  patchBot(ownerBot.id, () => ({ activeSessionId: d.conversationId }))
-                }
-                if (Array.isArray(d.messages) && d.messages.length > 0) {
-                  const hydrated: ChatMessage[] = d.messages
-                    .filter(
-                      (m) =>
-                        (m.content && m.content.trim()) ||
-                        (m.actions && m.actions.length > 0) ||
-                        (m.media && m.media.length > 0) ||
-                        (m.richWidgets && m.richWidgets.length > 0)
-                    )
-                    .map((m) => {
-                      const isUser = /^user$/i.test(m.role)
-                      const ts =
-                        typeof m.createdAt === 'number'
-                          ? m.createdAt
-                          : typeof m.createdAt === 'string'
-                            ? Date.parse(m.createdAt) || Date.now()
-                            : Date.now()
-                      const combinedRich: NonNullable<ChatMessage['richWidgets']> = [
-                        ...(m.richWidgets ?? [])
-                      ]
-                      if (m.actions && m.actions.length > 0) {
-                        combinedRich.push({
-                          kind: 'text_with_button',
-                          widgetId: `hark_act_${m.id}`,
-                          text: '',
-                          buttons: m.actions.map((a) => ({
-                            label: a.label || `Connect ${a.connector ?? ''}`,
-                            actionText: a.connector ? `Connect ${a.connector}` : a.label
-                          }))
-                        })
-                      }
-                      const richWidgets = combinedRich.length > 0 ? combinedRich : undefined
-                      const tools: ChatMessage['tools'] =
-                        m.toolCalls && m.toolCalls.length > 0
-                          ? m.toolCalls.map((tc) => ({
-                              id: tc.dispatchId,
-                              name: tc.name,
-                              status:
-                                tc.status === 'running'
-                                  ? 'running'
-                                  : tc.status === 'failed'
-                                    ? 'errored'
-                                    : 'completed',
-                              summary: tc.url || m.narration || undefined
-                            }))
-                          : m.narration || m.thought
-                            ? [
-                                {
-                                  id: `hark_thought_${m.id}`,
-                                  name: m.narration ? 'Agent Activity' : 'Thinking',
-                                  status: 'completed',
-                                  summary: (m.narration || m.thought || '').slice(0, 140)
-                                }
-                              ]
-                            : undefined
-                      return {
-                        id: isUser ? `hark_u_${m.id}` : `hark_${m.id}`,
-                        botId: ownerBot.id,
-                        accountId,
-                        role: isUser ? 'user' : 'bot',
-                        text: m.content?.trim() || '',
-                        createdAt: ts,
-                        delivery: isUser ? 'sent' : undefined,
-                        richWidgets,
-                        tools,
-                        ...(m.media && m.media.length > 0 ? { media: m.media } : {})
-                      }
-                    })
-                  if (hydrated.length > 0) {
-                    set((s) => ({
-                      messages: {
-                        ...s.messages,
-                        [ownerBot.id]: mergeHydratedMessages(s.messages[ownerBot.id] ?? [], hydrated)
-                      }
-                    }))
-                  }
-                }
-              })
-              .catch(() => undefined)
+          void bridge?.hark
+            ?.authStatus?.(accountId)
+            .then((st) => {
+              if (isCurrent() && (st.handle || st.displayName)) {
+                patchAccount(accountId, {
+                  handle: st.handle || get().accounts[accountId]?.handle || account.handle,
+                  displayName: st.displayName || get().accounts[accountId]?.displayName || account.displayName
+                })
+              }
+            })
+            .catch(() => undefined)
+          const bot = get().bots.find((b) => b.activeAccountId === accountId)
+          const selection = bot && sessionSelections.get(bot.id)
+          if (bot && (!selection || pendingHarkSelections.get(bot.id) !== selection)) {
+            void loadHarkSession(bot, bot.activeSessionId, selection).catch((error) => {
+              if (isCurrent()) patchAccount(accountId, { statusDetail: errorMessage(error) })
+            })
           }
+        } else if (account.platformId === 'gemini' && isLive) {
+          const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
+          await Promise.all(owners.map((bot) => get().switchGeminiSession(bot.id, bot.activeSessionId!)
+            .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
+        } else if (account.platformId === 'antigravity' && isLive) {
+          const bridge = electronBridge()
+          void bridge?.antigravity
+            ?.authStatus?.(accountId)
+            .then((st) => {
+              if (isCurrent() && (st.handle || st.displayName)) {
+                patchAccount(accountId, {
+                  handle: st.handle || get().accounts[accountId]?.handle || account.handle,
+                  displayName: st.displayName || get().accounts[accountId]?.displayName || account.displayName
+                })
+              }
+            })
+            .catch(() => undefined)
         } else if (account.platformId === 'dot' && status === 'online') {
           const bridge = electronBridge()
           const ownerBot =
@@ -1610,7 +2011,7 @@ export const useBotStore = create<BotHubState>()(
             void bridge.dot
               .authStatus(accountId)
               .then((st) => {
-                if (st.handle || st.displayName) {
+                if (isCurrent() && (st.handle || st.displayName)) {
                   patchAccount(accountId, {
                     handle: st.handle || account.handle,
                     displayName: st.displayName || account.displayName
@@ -1621,42 +2022,19 @@ export const useBotStore = create<BotHubState>()(
             void bridge.dot
               .rpc({ accountId, op: 'listRoomMessages', limit: 32 })
               .then((res) => {
-                if (!res.ok || !res.data || typeof res.data !== 'object') return
-                const d = res.data as {
-                  roomId?: string
-                  dotId?: string
-                  messages?: Array<{
-                    id: string
-                    role: 'user' | 'bot'
-                    text: string
-                    createdAtMs: number
-                    media?: ChatMessage['media']
-                  }>
-                }
+                if (!isCurrent() || !res.ok || !res.data || typeof res.data !== 'object') return
+                const d = res.data as { roomId?: string; messages?: unknown }
                 if (d.roomId) {
                   patchBot(ownerBot.id, () => ({ activeSessionId: d.roomId }))
                 }
-                if (Array.isArray(d.messages) && d.messages.length > 0) {
-                  const hydrated: ChatMessage[] = d.messages
-                    .filter((m) => (m.text && m.text.trim()) || (m.media && m.media.length > 0))
-                    .map((m) => ({
-                      id: normalizeDotMsgId(m.id, m.role),
-                      botId: ownerBot.id,
-                      accountId,
-                      role: m.role,
-                      text: (m.text || '').trim(),
-                      createdAt: m.createdAtMs || Date.now(),
-                      delivery: m.role === 'user' ? 'sent' : undefined,
-                      ...(m.media && m.media.length > 0 ? { media: m.media } : {})
-                    }))
-                  if (hydrated.length > 0) {
-                    set((s) => ({
-                      messages: {
-                        ...s.messages,
-                        [ownerBot.id]: mergeHydratedMessages(s.messages[ownerBot.id] ?? [], hydrated)
-                      }
-                    }))
-                  }
+                const hydrated = dotHistory(d.messages, ownerBot.id, accountId)
+                if (hydrated.length > 0) {
+                  set((s) => ({
+                    messages: {
+                      ...s.messages,
+                      [ownerBot.id]: mergeHydratedMessages(s.messages[ownerBot.id] ?? [], hydrated)
+                    }
+                  }))
                 }
               })
               .catch(() => undefined)
@@ -1666,7 +2044,7 @@ export const useBotStore = create<BotHubState>()(
           void bridge?.grok
             ?.authStatus(accountId)
             .then((st) => {
-              if (st.accountSlot) {
+              if (isCurrent() && st.accountSlot) {
                 const latestAcc = get().accounts[accountId]
                 patchAccount(accountId, {
                   handle: st.accountSlot,
@@ -1676,11 +2054,18 @@ export const useBotStore = create<BotHubState>()(
             })
             .catch(() => undefined)
           await get().syncGrokAccountBots(accountId)
+        } else if (account.platformId === 'cue' && (status === 'online' || status === 'busy')) {
+          await get().syncCueAccountBots(accountId)
+        } else if (account.platformId === 'ds-bot' && (status === 'online' || status === 'busy')) {
+          await get().syncDsBotAccountBots(accountId)
         }
       } catch (error) {
-        patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
+        if (isCurrent()) patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
       } finally {
-        patchAccount(accountId, { pending: false })
+        if (accountConnections.get(accountId) === connection) {
+          accountConnections.delete(accountId)
+          if (!accountCleanup.has(accountId)) patchAccount(accountId, { pending: false })
+        }
       }
     },
 
@@ -1698,7 +2083,12 @@ export const useBotStore = create<BotHubState>()(
         const status = await adapter.openLogin(accountId, bot?.id)
         patchAccount(accountId, {
           status,
-          statusDetail: status === 'offline' ? '在弹出的窗口里完成 Muse 登录' : undefined
+          statusDetail:
+            status === 'offline'
+              ? '在弹出的窗口里完成 Muse 登录'
+              : status === 'error'
+                ? get().accounts[accountId]?.statusDetail
+                : undefined
         })
       } catch (error) {
         patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
@@ -1727,20 +2117,51 @@ export const useBotStore = create<BotHubState>()(
         } else if (adapter.openLogin) {
           await adapter.openLogin(accountId, bot?.id)
         }
-        patchAccount(accountId, {
-          status: account.status === 'online' ? 'online' : 'offline',
-          statusDetail: openInBrowser
-            ? '已在默认浏览器打开授权页，点击确认后自动同步全部 Bot'
-            : '在弹出的窗口完成登录，成功后自动同步账号下全部 Bot'
-        })
-      } catch (error) {
-        patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
-      } finally {
         patchAccount(accountId, { pending: false })
+        const latest = get().accounts[accountId]
+        const authSt = await bridge?.grok?.authStatus?.(accountId).catch(() => null)
+        if (authSt?.signedIn) {
+          const nextStatus: ConnectionStatus =
+            latest?.status === 'busy' || latest?.status === 'attention' ? latest.status : 'online'
+          patchAccount(accountId, {
+            pending: false,
+            status: nextStatus,
+            statusDetail: undefined,
+            ...(authSt.accountSlot
+              ? {
+                  handle: authSt.accountSlot,
+                  displayName: latest?.label || authSt.accountSlot
+                }
+              : {})
+          })
+          void get().connectAccount(accountId)
+        } else if (
+          latest?.status === 'online' ||
+          latest?.status === 'busy' ||
+          latest?.status === 'attention'
+        ) {
+          patchAccount(accountId, { pending: false })
+        } else {
+          patchAccount(accountId, {
+            pending: false,
+            status: 'offline',
+            statusDetail: openInBrowser
+              ? '已在默认浏览器打开授权页，点击确认后自动同步全部 Bot'
+              : '在弹出的窗口完成登录，成功后自动同步账号下全部 Bot'
+          })
+        }
+      } catch (error) {
+        patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error), pending: false })
+      } finally {
+        if (get().accounts[accountId]?.pending) {
+          patchAccount(accountId, { pending: false })
+        }
       }
     },
 
     syncGrokAccountBots: async (accountId, opts) => {
+      if (accountCleanup.has(accountId) || credentialCleanup) return 0
+      const isCurrent = watchAccount(accountId)
       const adapter = adapterRegistry.get('grok') as
         | {
             connect?: (id: string) => Promise<ConnectionStatus>
@@ -1769,6 +2190,7 @@ export const useBotStore = create<BotHubState>()(
       if (!get().accounts[accountId]) {
         const bridge = electronBridge()
         const authSt = await bridge?.grok?.authStatus?.(accountId).catch(() => null)
+        if (!isCurrent()) return 0
         const slot = authSt?.accountSlot || ''
         set((s) => ({
           accounts: {
@@ -1783,6 +2205,7 @@ export const useBotStore = create<BotHubState>()(
           }
         }))
         await adapter.connect?.(accountId).catch(() => undefined)
+        if (!isCurrent()) return 0
       }
 
       if (opts?.includeDismissed) {
@@ -1796,6 +2219,27 @@ export const useBotStore = create<BotHubState>()(
       let agents = adapter.listCachedAgents?.(accountId) ?? []
       if (agents.length === 0 && adapter.refreshAgents) {
         agents = await adapter.refreshAgents(accountId).catch(() => [])
+      }
+
+      const authSt =
+        agents.length > 0
+          ? null
+          : await electronBridge()?.grok?.authStatus?.(accountId).catch(() => null)
+      if (!isCurrent()) return 0
+      const currentAcc = get().accounts[accountId]
+      if (currentAcc && (agents.length > 0 || authSt?.signedIn)) {
+        const patch: Partial<BotAccount> = {}
+        if (currentAcc.status === 'offline' || currentAcc.status === 'error') {
+          patch.status = 'online'
+          patch.statusDetail = undefined
+        }
+        if (authSt?.accountSlot && !currentAcc.handle) {
+          patch.handle = authSt.accountSlot
+          patch.displayName = currentAcc.label || authSt.accountSlot
+        }
+        if (Object.keys(patch).length > 0) {
+          patchAccount(accountId, patch)
+        }
       }
 
       const state = get()
@@ -1854,11 +2298,10 @@ export const useBotStore = create<BotHubState>()(
       // Match or create one sidebar Bot per Grok Agent
       const claimedBotIds = new Set<string>()
       const botsToHydrate: Array<{ botId: string; agentId: string }> = []
-      let nextBots = [...state.bots]
+      const nextBots = [...state.bots]
       const nextMessages = { ...state.messages }
-
-      const isGenericGrokName = (name: string) =>
-        /^Grok(?:\s+Bot)?(?:\s+\d+)?$/i.test(name.trim())
+      const otherGrokNames = grokNamesForOtherAccounts(nextBots, accountId)
+      const accountSuffix = get().accounts[accountId]?.handle || accountId.slice(-4)
 
       // Pass 1: exact selectedAgentId matches
       const unmatchedAgents: typeof visibleAgents = []
@@ -1875,7 +2318,10 @@ export const useBotStore = create<BotHubState>()(
           claimedBotIds.add(prev.id)
           nextBots[exactIdx] = {
             ...prev,
-            name: isGenericGrokName(prev.name) && agent.name ? agent.name : prev.name,
+            name:
+              isGenericGrokName(prev.name) && agent.name
+                ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix)
+                : prev.name,
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
@@ -1900,7 +2346,7 @@ export const useBotStore = create<BotHubState>()(
           claimedBotIds.add(prev.id)
           nextBots[placeholderIdx] = {
             ...prev,
-            name: agent.name || prev.name,
+            name: agent.name ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
@@ -1912,7 +2358,7 @@ export const useBotStore = create<BotHubState>()(
           claimedBotIds.add(newBotId)
           const newBot: Bot = {
             id: newBotId,
-            name: agent.name || 'Grok Bot',
+            name: disambiguateGrokBotName(nextBots, agent.name || 'Grok Bot', otherGrokNames, accountSuffix),
             emoji: '🤖',
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
@@ -1969,6 +2415,244 @@ export const useBotStore = create<BotHubState>()(
       return accountBots.length
     },
 
+    syncDsBotAccountBots: async (accountId, opts) => {
+      if (accountCleanup.has(accountId) || credentialCleanup) return 0
+      const isCurrent = watchAccount(accountId)
+      const adapter = adapterRegistry.get('ds-bot') as
+        | {
+            connect?: (accId: string) => Promise<ConnectionStatus>
+            listCachedAgents?: (accId: string) => Array<{
+              id: string
+              name: string
+              description?: string
+              avatarShape?: string
+              avatarColor?: string
+            }>
+            refreshAgents?: (accId: string) => Promise<
+              Array<{
+                id: string
+                name: string
+                description?: string
+                avatarShape?: string
+                avatarColor?: string
+              }>
+            >
+            bindConversationAgent?: (convId: string, agentId: string, accId?: string) => void
+          }
+        | undefined
+      if (!adapter) return 0
+
+      if (!get().accounts[accountId]) {
+        const auth = await electronBridge()?.dsBot?.authStatus?.(accountId).catch(() => null)
+        if (!isCurrent()) return 0
+        set((s) => ({
+          accounts: {
+            ...s.accounts,
+            [accountId]: {
+              id: accountId,
+              platformId: 'ds-bot',
+              displayName: auth?.displayName || auth?.hostName || 'DS Bot',
+              handle: auth?.handle || auth?.baseUrl || auth?.relayServer || '',
+              status: auth?.signedIn ? 'online' : 'offline'
+            }
+          }
+        }))
+      }
+
+      if (opts?.includeDismissed) {
+        set((s) => {
+          if (!s.dismissedDsBotAgents[accountId]) return s
+          const { [accountId]: _cleared, ...rest } = s.dismissedDsBotAgents
+          return { dismissedDsBotAgents: rest }
+        })
+      }
+
+      let agents = await adapter.refreshAgents?.(accountId).catch(() => []) ?? []
+      if (agents.length === 0) {
+        agents = adapter.listCachedAgents?.(accountId) ?? []
+      }
+      if (!isCurrent()) return 0
+
+      const state = get()
+      if (!state.accounts[accountId] || state.accounts[accountId]?.platformId !== 'ds-bot') {
+        return 0
+      }
+
+      const dismissed = new Set(
+        opts?.includeDismissed ? [] : (state.dismissedDsBotAgents[accountId] ?? [])
+      )
+      const visibleAgents = agents.filter((a) => !dismissed.has(a.id))
+      const allAgentIds = new Set(agents.map((a) => a.id))
+
+      let groups = state.groups
+      const existingForAccount = state.bots.filter(
+        (b) => b.platformId === 'ds-bot' && b.accountIds.includes(accountId)
+      )
+      const selectedGroup = state.bots.find((b) => b.id === state.selectedBotId)?.groupId
+      const targetGroupId =
+        opts?.preferredGroupId ??
+        existingForAccount[0]?.groupId ??
+        selectedGroup ??
+        groups[0]?.id ??
+        createId('grp')
+      if (!groups.some((g) => g.id === targetGroupId)) {
+        groups = [...groups, { id: targetGroupId, name: 'Workspace' }]
+      }
+
+      if (visibleAgents.length === 0) {
+        if (existingForAccount.length === 0 && agents.length === 0) {
+          const placeholderId = createId('bot')
+          const acc = get().accounts[accountId]
+          const bot: Bot = {
+            id: placeholderId,
+            name: acc?.displayName || 'DS Bot',
+            emoji: '🐋',
+            description: '',
+            platformId: 'ds-bot',
+            groupId: targetGroupId,
+            accountIds: [accountId],
+            activeAccountId: accountId,
+            memory: [],
+            notes: '',
+            createdAt: Date.now(),
+            unread: 0
+          }
+          set((s) => ({
+            groups,
+            bots: [...s.bots, bot],
+            messages: { ...s.messages, [bot.id]: s.messages[bot.id] ?? [] },
+            selectedBotId: opts?.selectFirst || !s.selectedBotId ? bot.id : s.selectedBotId,
+            collapsedGroups: { ...s.collapsedGroups, [targetGroupId]: false }
+          }))
+          return 1
+        }
+        return existingForAccount.length
+      }
+
+      const claimedBotIds = new Set<string>()
+      const botsToHydrate: Array<{ botId: string; agentId: string }> = []
+      const nextBots = [...state.bots]
+      const nextMessages = { ...state.messages }
+      const otherDsNames = dsBotNamesForOtherAccounts(nextBots, accountId)
+      const accountSuffix = get().accounts[accountId]?.displayName || get().accounts[accountId]?.handle || accountId.slice(-4)
+
+      const unmatchedAgents: typeof visibleAgents = []
+      for (const agent of visibleAgents) {
+        const exactIdx = nextBots.findIndex(
+          (b) =>
+            b.platformId === 'ds-bot' &&
+            b.accountIds.includes(accountId) &&
+            b.selectedAgentId === agent.id &&
+            !claimedBotIds.has(b.id)
+        )
+        if (exactIdx >= 0) {
+          const prev = nextBots[exactIdx]!
+          claimedBotIds.add(prev.id)
+          nextBots[exactIdx] = {
+            ...prev,
+            name:
+              isGenericDsBotName(prev.name) && agent.name
+                ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
+                : prev.name,
+            description: agent.description ?? prev.description,
+            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+          }
+          adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
+        } else {
+          unmatchedAgents.push(agent)
+        }
+      }
+
+      for (const agent of unmatchedAgents) {
+        const placeholderIdx = nextBots.findIndex(
+          (b) =>
+            b.platformId === 'ds-bot' &&
+            b.accountIds.includes(accountId) &&
+            !claimedBotIds.has(b.id) &&
+            (!b.selectedAgentId || !allAgentIds.has(b.selectedAgentId))
+        )
+        if (placeholderIdx >= 0) {
+          const prev = nextBots[placeholderIdx]!
+          claimedBotIds.add(prev.id)
+          nextBots[placeholderIdx] = {
+            ...prev,
+            name: agent.name
+              ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
+              : prev.name,
+            selectedAgentId: agent.id,
+            description: agent.description ?? prev.description,
+            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+          }
+          botsToHydrate.push({ botId: prev.id, agentId: agent.id })
+        } else {
+          const newBotId = createId('bot')
+          claimedBotIds.add(newBotId)
+          const isGroup = agent.id.startsWith('room:')
+          const newBot: Bot = {
+            id: newBotId,
+            name: disambiguateDsBotName(
+              nextBots,
+              agent.name || (isGroup ? 'DS Bot 群聊' : 'DS Bot'),
+              otherDsNames,
+              accountSuffix
+            ),
+            emoji: isGroup ? '👥' : '🐋',
+            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
+            selectedAgentId: agent.id,
+            description: agent.description ?? '',
+            platformId: 'ds-bot',
+            groupId: targetGroupId,
+            accountIds: [accountId],
+            activeAccountId: accountId,
+            memory: [],
+            notes: '',
+            createdAt: Date.now(),
+            unread: 0
+          }
+          nextBots.push(newBot)
+          nextMessages[newBotId] = nextMessages[newBotId] ?? []
+          botsToHydrate.push({ botId: newBotId, agentId: agent.id })
+        }
+      }
+
+      const accountBots = nextBots.filter(
+        (b) => b.platformId === 'ds-bot' && b.accountIds.includes(accountId)
+      )
+      const firstAccountBot = accountBots[0]
+      const nextSelectedId =
+        opts?.selectFirst && firstAccountBot
+          ? firstAccountBot.id
+          : state.selectedBotId ?? firstAccountBot?.id ?? null
+
+      set((s) => ({
+        groups,
+        bots: nextBots,
+        messages: nextMessages,
+        selectedBotId: nextSelectedId,
+        collapsedGroups: { ...s.collapsedGroups, [targetGroupId]: false }
+      }))
+
+      const hydrateSet = new Map<string, string>()
+      for (const item of botsToHydrate) hydrateSet.set(item.botId, item.agentId)
+      const activeSelected = get().bots.find((b) => b.id === get().selectedBotId)
+      if (
+        activeSelected &&
+        activeSelected.platformId === 'ds-bot' &&
+        activeSelected.accountIds.includes(accountId) &&
+        activeSelected.selectedAgentId
+      ) {
+        hydrateSet.set(activeSelected.id, activeSelected.selectedAgentId)
+      }
+      for (const [bId, agId] of hydrateSet.entries()) {
+        get().setSelectedAgent(bId, agId)
+      }
+
+      return accountBots.length
+    },
+
     openHarkLogin: async (accountId) => {
       const account = get().accounts[accountId]
       const adapter = account && adapterRegistry.get(account.platformId)
@@ -1983,7 +2667,12 @@ export const useBotStore = create<BotHubState>()(
         const status = await adapter.openLogin(accountId, bot?.id)
         patchAccount(accountId, {
           status,
-          statusDetail: status === 'offline' ? '在弹出的窗口完成 Hark 登录' : undefined
+          statusDetail:
+            status === 'offline'
+              ? '在弹出的窗口完成 Hark 登录'
+              : status === 'error'
+                ? get().accounts[accountId]?.statusDetail
+                : undefined
         })
       } catch (error) {
         patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
@@ -2006,7 +2695,12 @@ export const useBotStore = create<BotHubState>()(
         const status = await adapter.openLogin(accountId, bot?.id)
         patchAccount(accountId, {
           status,
-          statusDetail: status === 'offline' ? '在弹出的窗口完成 ChatGPT 登录或导入凭据' : undefined
+          statusDetail:
+            status === 'offline'
+              ? '在弹出的窗口完成 ChatGPT 登录或导入凭据'
+              : status === 'error'
+                ? get().accounts[accountId]?.statusDetail
+                : undefined
         })
       } catch (error) {
         patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
@@ -2029,13 +2723,304 @@ export const useBotStore = create<BotHubState>()(
         const status = await adapter.openLogin(accountId, bot?.id)
         patchAccount(accountId, {
           status,
-          statusDetail: status === 'offline' ? '在弹出的窗口完成 Google Antigravity 登录' : undefined
+          statusDetail:
+            status === 'offline'
+              ? '在弹出的窗口完成 Google Antigravity 登录'
+              : status === 'error'
+                ? get().accounts[accountId]?.statusDetail
+                : undefined
         })
       } catch (error) {
         patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
       } finally {
         patchAccount(accountId, { pending: false })
       }
+    },
+
+    openCueLogin: async (accountId, openInBrowser = false) => {
+      const account = get().accounts[accountId]
+      const adapter = account && adapterRegistry.get(account.platformId)
+      if (!account || !adapter || account.pending || credentialCleanup || accountCleanup.has(accountId)) return
+      if (account.platformId !== 'cue') {
+        await get().connectAccount(accountId)
+        return
+      }
+      patchAccount(accountId, {
+        pending: true,
+        statusDetail: openInBrowser ? '请在浏览器完成 Cue 登录授权…' : '请在弹出的窗口完成 Cue 登录…'
+      })
+      const isCurrent = watchAccount(accountId)
+      try {
+        const bridge = electronBridge()
+        if (bridge?.cue?.openLogin) {
+          await bridge.cue.openLogin({ accountId, openInBrowser })
+        } else if (adapter.openLogin) {
+          await adapter.openLogin(accountId)
+        }
+        if (!isCurrent()) return
+        patchAccount(accountId, { pending: false })
+        const authSt = await bridge?.cue?.authStatus?.(accountId).catch(() => null)
+        if (isCurrent() && authSt?.signedIn) {
+          patchAccount(accountId, {
+            pending: false,
+            status: 'online',
+            statusDetail: undefined,
+            ...(authSt.handle ? { handle: authSt.handle, displayName: account.label || authSt.displayName || authSt.handle } : {})
+          })
+          await get().syncCueAccountBots(accountId)
+        }
+      } catch (error) {
+        if (isCurrent()) patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error), pending: false })
+      } finally {
+        if (isCurrent() && get().accounts[accountId]?.pending) {
+          patchAccount(accountId, { pending: false })
+        }
+      }
+    },
+
+    importCueCredentials: async (accountId, credential) => {
+      const bridge = electronBridge()
+      if (!bridge?.cue?.importCredentials) {
+        throw new Error('Cue IPC unavailable')
+      }
+      if (credentialCleanup || accountCleanup.has(accountId)) throw new Error('Cue credentials are being cleared')
+      const isCurrent = watchAccount(accountId)
+      const cue = bridge.cue
+      const previous = cueCredentialImports.get(accountId)
+      const importing = (previous ?? Promise.resolve()).catch(() => undefined).then(() => {
+        if (!isCurrent()) throw new Error('Cue account changed while importing credentials')
+        return cue.importCredentials({ accountId, credential, verifyApiKey: true })
+      })
+      cueCredentialImports.set(accountId, importing)
+      const st = await importing.finally(() => {
+        if (cueCredentialImports.get(accountId) === importing) cueCredentialImports.delete(accountId)
+      })
+      if (!isCurrent()) return
+      const handle = st.handle || st.accountSlot || ''
+      set((s) => ({
+        accounts: {
+          ...s.accounts,
+          [accountId]: {
+            ...s.accounts[accountId],
+            id: accountId,
+            platformId: 'cue',
+            displayName: s.accounts[accountId]?.label || st.displayName || handle || 'Cue',
+            handle,
+            status: st.signedIn ? 'online' : 'offline',
+            statusDetail: undefined
+          }
+        }
+      }))
+      if (st.signedIn) {
+        await get().syncCueAccountBots(accountId, { selectFirst: true })
+      }
+    },
+
+    syncCueAccountBots: async (accountId, opts) => {
+      const owner = get().accounts[accountId]
+      const hadOwner = Boolean(owner)
+      if (
+        (owner && owner.platformId !== 'cue') ||
+        (!owner && accountGenerations.has(accountId)) ||
+        credentialCleanup ||
+        accountCleanup.has(accountId)
+      ) {
+        return 0
+      }
+      const isCurrent = watchAccount(accountId)
+      const rosterGeneration = cueRosterGenerations.get(accountId)
+      const isRosterCurrent = () => isCurrent() && cueRosterGenerations.get(accountId) === rosterGeneration
+      const rosterSelections = new Map(get().bots.filter((b) => b.accountIds.includes(accountId)).map((b) => [
+        b.id, { bot: b, selection: sessionSelections.get(b.id) }
+      ]))
+      const bridge = electronBridge()
+      const authSt = await bridge?.cue?.authStatus?.(accountId).catch(() => null)
+      const sessionSt = !authSt ? await bridge?.cue?.getSession?.(accountId).catch(() => null) : null
+      const handle = (authSt?.handle || authSt?.accountSlot || sessionSt?.handle || sessionSt?.accountSlot || '').trim()
+      const signedIn = Boolean(authSt?.signedIn ?? sessionSt?.signedIn ?? true)
+
+      if (!isRosterCurrent()) return 0
+
+      let agents: Array<{ id: string; name: string; description?: string; sessionId?: string }> = []
+      if (bridge?.cue?.rpc) {
+        const res = await bridge.cue.rpc({ accountId, op: 'listAgents' }).catch(() => null)
+        if (res?.ok && res.data) {
+          const nestedAgents = asObj(res.data)?.agents
+          const rawList = Array.isArray(res.data)
+            ? res.data
+            : Array.isArray(nestedAgents)
+              ? nestedAgents
+              : []
+          for (const item of rawList) {
+            if (!item || typeof item !== 'object') continue
+            const rec = item as Record<string, unknown>
+            const id = String(rec['id'] ?? rec['agentId'] ?? '').trim()
+            if (!id) continue
+            const sessionRaw = rec['sessionId'] ?? rec['sessionUid'] ?? rec['session_uid']
+            const sessionId = trimStr(sessionRaw) || undefined
+            agents.push({
+              id,
+              name: String(rec['name'] ?? rec['title'] ?? 'Cue').trim() || 'Cue',
+              description: typeof rec['description'] === 'string' ? rec['description'] : undefined,
+              ...(sessionId ? { sessionId } : {})
+            })
+          }
+        }
+      }
+
+      if (agents.length === 0) {
+        agents = [{ id: `cue_default_${accountId}`, name: 'Cue' }]
+      }
+
+      const state = get()
+      const currentAccount = state.accounts[accountId]
+      if (
+        !isRosterCurrent() ||
+        (currentAccount && currentAccount.platformId !== 'cue') ||
+        (hadOwner && !currentAccount) ||
+        accountCleanup.has(accountId)
+      ) {
+        return 0
+      }
+      let groups = state.groups
+      const existingForAccount = state.bots.filter(
+        (b) => b.platformId === 'cue' && b.accountIds.includes(accountId)
+      )
+      const targetGroupId =
+        opts?.preferredGroupId ??
+        existingForAccount[0]?.groupId ??
+        state.groups[0]?.id ??
+        createId('grp')
+      if (!groups.some((g) => g.id === targetGroupId)) {
+        groups = [...groups, { id: targetGroupId, name: 'Workspace' }]
+      }
+
+      const nextBots = [...state.bots]
+      const nextMessages = { ...state.messages }
+      let nextState = state
+      const claimedIds = new Set<string>()
+      const incomingAgentIds = new Set(agents.map((a) => a.id))
+      for (const agent of agents) {
+        let existingIdx = nextBots.findIndex(
+          (b) =>
+            b.platformId === 'cue' &&
+            b.accountIds.includes(accountId) &&
+            !claimedIds.has(b.id) &&
+            b.selectedAgentId === agent.id
+        )
+        if (existingIdx < 0) {
+          existingIdx = nextBots.findIndex(
+            (b) =>
+              b.platformId === 'cue' &&
+              b.accountIds.includes(accountId) &&
+              !claimedIds.has(b.id) &&
+              isCuePlaceholderAgentId(b.selectedAgentId) &&
+              !incomingAgentIds.has(b.selectedAgentId ?? '')
+          )
+        }
+        if (existingIdx >= 0) {
+          const prev = nextBots[existingIdx]!
+          claimedIds.add(prev.id)
+          const others = nextBots.filter((_, i) => i !== existingIdx)
+          const name = syncedCueBotName(others, prev, agent, handle)
+          const rosterSelection = rosterSelections.get(prev.id)
+          const ownsSelection = rosterSelection && isCurrentSession(rosterSelection.bot, rosterSelection.selection)
+          const selectedAgentId = ownsSelection && prev.activeAccountId === accountId ? agent.id : prev.selectedAgentId
+          const activeSessionId = ownsSelection && prev.activeAccountId === accountId
+            ? agent.sessionId ?? prev.activeSessionId : prev.activeSessionId
+          if (prev.selectedAgentId !== selectedAgentId || prev.activeSessionId !== activeSessionId) {
+            markSessionSelection(prev.id)
+            transcriptTransitions.delete(prev.id)
+            nextState = { ...nextState, ...clearedSession(nextState, prev) }
+            const changedSession = prev.activeSessionId && prev.activeSessionId !== activeSessionId
+            nextMessages[prev.id] = changedSession ? [] : (nextMessages[prev.id] ?? []).filter(
+              (m) => m.accountId === accountId && (!m.agentId || m.agentId === selectedAgentId)
+            )
+          }
+          nextBots[existingIdx] = {
+            ...prev,
+            name,
+            selectedAgentId,
+            activeSessionId,
+            description: agent.description ?? prev.description
+          }
+        } else {
+          const newBotId = createId('bot')
+          claimedIds.add(newBotId)
+          const newBot: Bot = {
+            id: newBotId,
+            name: newCueBotName(nextBots, agent.name, handle),
+            emoji: '✨',
+            selectedAgentId: agent.id,
+            ...(agent.sessionId ? { activeSessionId: agent.sessionId } : {}),
+            description: agent.description ?? '',
+            platformId: 'cue',
+            groupId: targetGroupId,
+            accountIds: [accountId],
+            activeAccountId: accountId,
+            memory: [],
+            notes: '',
+            createdAt: Date.now(),
+            unread: 0
+          }
+          nextBots.push(newBot)
+          nextMessages[newBotId] = nextMessages[newBotId] ?? []
+        }
+      }
+
+      const accountBots = nextBots.filter(
+        (b) => b.platformId === 'cue' && b.accountIds.includes(accountId)
+      )
+      set((s) => {
+        const nextSelectedId =
+          opts?.selectFirst && accountBots[0]
+            ? accountBots[0].id
+            : (s.selectedBotId ?? accountBots[0]?.id ?? null)
+        const switchedSelection = nextSelectedId !== s.selectedBotId
+        const rememberedMap =
+          switchedSelection && s.selectedBotId
+            ? { ...(s.webSessionByBot ?? {}), [s.selectedBotId]: s.webSessionOpen }
+            : (s.webSessionByBot ?? {})
+        return {
+          groups,
+          bots: nextBots,
+          typing: nextState.typing,
+          activity: nextState.activity,
+          replyingTo: nextState.replyingTo,
+          chatActionErrors: nextState.chatActionErrors,
+          accounts: {
+            ...nextState.accounts,
+            [accountId]: {
+              ...currentAccount,
+              id: accountId,
+              platformId: 'cue',
+              displayName: currentAccount?.label || authSt?.displayName || handle || currentAccount?.displayName || 'Cue',
+              handle: handle || currentAccount?.handle || '',
+              status: signedIn ? 'online' : (currentAccount?.status ?? 'offline')
+            }
+          },
+          messages: nextMessages,
+          selectedBotId: nextSelectedId,
+          webSessionOpen: switchedSelection ? Boolean(nextSelectedId && rememberedMap[nextSelectedId]) : s.webSessionOpen,
+          webSessionByBot: rememberedMap,
+          webSessionTargetUrl: switchedSelection ? null : s.webSessionTargetUrl,
+          collapsedGroups: { ...s.collapsedGroups, [targetGroupId]: false }
+        }
+      })
+
+      if (bridge?.cue?.rpc) {
+        for (const bot of accountBots) {
+          void hydrateCueHistoryForBot(accountId, bot)
+        }
+      }
+
+      return accountBots.length
+    },
+
+    hydrateCueBotHistory: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot || bot.platformId !== 'cue' || !bot.activeAccountId) return 0
+      return await hydrateCueHistoryForBot(bot.activeAccountId, bot)
     },
 
     setGrokAccessToken: async (accountId, accessToken, accountSlot, machineId, refreshToken) => {
@@ -2087,8 +3072,15 @@ export const useBotStore = create<BotHubState>()(
           }) => void
         }
         grok.setAuth?.({ accountId, signedIn: true, accountSlot: resolvedSlot, machineId })
-        patchAccount(accountId, { pending: false })
+        patchAccount(accountId, { status: 'online', statusDetail: undefined, pending: false })
         await get().connectAccount(accountId)
+        const postAcc = get().accounts[accountId]
+        if (postAcc && (postAcc.status === 'offline' || postAcc.status === 'error')) {
+          const authSt = await bridge?.grok?.authStatus?.(accountId).catch(() => null)
+          if (authSt === null || authSt?.signedIn) {
+            patchAccount(accountId, { status: 'online', statusDetail: undefined })
+          }
+        }
       } catch (error) {
         if (get().accounts[accountId]) {
           patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error), pending: false })
@@ -2112,29 +3104,44 @@ export const useBotStore = create<BotHubState>()(
       }
     },
 
-    clearAllCredentials: async () => {
+    clearAllCredentials: () => {
+      if (credentialCleanup) return credentialCleanup
       const bridge = electronBridge()
       const allAccounts = Object.values(get().accounts)
-      for (const acc of allAccounts) {
-        await get().signOutAccount(acc.id).catch(() => undefined)
-      }
-      await bridge?.dot?.clearAuth?.('*').catch(() => undefined)
-      await bridge?.grok?.clearAuth?.('*').catch(() => undefined)
-      await bridge?.hermes?.clearAuth?.('*').catch(() => undefined)
-      await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
-      await bridge?.vault?.clearAll?.().catch(() => undefined)
-      try {
-        if (typeof window !== 'undefined') {
-          window.localStorage.removeItem('bothub.dot.memorySnapshot')
+      workspaceGeneration = Symbol()
+      credentialCleanup = Promise.resolve().then(async () => {
+        await Promise.all(allAccounts.map((acc) => get().signOutAccount(acc.id)))
+        await Promise.allSettled(cueCredentialImports.values())
+        await bridge?.dot?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.grok?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.cue?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.gemini?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.hermes?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.dsBot?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
+        await bridge?.vault?.clearAll?.().catch(() => undefined)
+        try {
+          if (typeof window !== 'undefined') window.localStorage.removeItem('bothub.dot.memorySnapshot')
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
-      }
+      }).finally(() => {
+        credentialCleanup = undefined
+        flushWorkspacePersistence()
+      })
+      return credentialCleanup
     },
 
     resetWorkspace: async () => {
       await get().clearAllCredentials()
+      await electronBridge()?.gemini?.clearHistory('*')
       const fresh = createSeed()
+      sessionSelections.clear()
+      pendingHarkSelections.clear()
+      transcriptTransitions.clear()
+      accountGenerations.clear()
+      cueRosterGenerations.clear()
+      workspaceGeneration = Symbol()
       set({
         groups: fresh.groups,
         bots: fresh.bots,
@@ -2142,9 +3149,18 @@ export const useBotStore = create<BotHubState>()(
         messages: fresh.messages,
         typing: {},
         activity: {},
+        hermesSessionErrors: {},
+        chatActionErrors: {},
+        replyingTo: {},
+        dismissedGrokAgents: {},
+        dismissedDsBotAgents: {},
+        webSessionByBot: {},
+        webSessionOpen: false,
+        webSessionTargetUrl: null,
         selectedBotId: null,
         collapsedGroups: {}
       })
+      flushWorkspacePersistence()
     }
   }
   },
@@ -2152,22 +3168,17 @@ export const useBotStore = create<BotHubState>()(
     name: 'bothub-workspace-v1',
     storage: workspaceStorage,
     // Nothing is in flight after a restart; drop stale `sending`/`pending`.
-    merge: (persisted, current) => ({
-      ...current,
-      ...sanitizePersisted((persisted ?? {}) as Partial<BotHubState>)
-    }),
-    partialize: (state) => ({
-      groups: state.groups,
-      bots: state.bots,
-      accounts: state.accounts,
-      messages: toPersistedMessages(state.messages),
-      selectedBotId: state.selectedBotId,
-      collapsedGroups: state.collapsedGroups,
-      dismissedGrokAgents: state.dismissedGrokAgents,
-      infoPanelOpen: state.infoPanelOpen,
-      sidebarCollapsed: state.sidebarCollapsed,
-      sidebarWidth: state.sidebarWidth
-    })
+    merge: (persisted, current) => {
+      const restored = { ...current, ...sanitizePersisted((persisted ?? {}) as Partial<BotHubState>) }
+      return {
+        ...restored,
+        webSessionOpen: restored.selectedBotId ? restored.webSessionByBot[restored.selectedBotId] === true : false
+      }
+    },
+    partialize: partializeWorkspace,
+    onRehydrateStorage: () => (state) => {
+      if (state) lastWorkspace = partializeWorkspace(state)
+    }
   }
 )
 )

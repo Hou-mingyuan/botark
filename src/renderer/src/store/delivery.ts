@@ -8,9 +8,24 @@ import type { BotAccount, ChatMessage } from "@/types"
 export const SEND_HARD_TIMEOUT_MS = 12 * 60_000
 
 export const SEND_TIMEOUT_TEXT = "发送超时，可能已经送达；重试前先确认对方是否收到"
+export const SEND_STILL_PENDING_TEXT = "发送超时，可能已经送达；正在等待原发送完成"
 export const INTERRUPTED_SEND_TEXT = "应用关闭时还没确认送达，可能已经发出；重试前先确认"
 export const INTERRUPTED_REPLY_TEXT = "已送达，但应用关闭时回复还没收完"
 export const ACCEPTED_THEN_FAILED_TEXT = "已送达，但等待回复时出错；重发前先确认对方是否已回复"
+export const SUPERSEDED_REPLY_TEXT = "已送达，后续新消息已接替等待"
+export const SUPERSEDED_SEND_TEXT = "已被后续新消息替代"
+
+const ELECTRON_IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+':\s*(?:[A-Za-z0-9_]*Error:\s*)*/i
+const SUPERSEDED_ERROR_RE = /\bmuse turn superseded\b/i
+
+/** Strip Electron IPC remote-method wrappers and normalize verbose whitespace for inline UI errors. */
+export function formatDeliveryError(error: unknown, fallback = ""): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : ""
+  const stripped = raw.replace(ELECTRON_IPC_ERROR_PREFIX, "").replace(/\s+/g, " ").trim()
+  if (!stripped) return fallback
+  if (SUPERSEDED_ERROR_RE.test(stripped)) return SUPERSEDED_SEND_TEXT
+  return stripped
+}
 
 /**
  * Delivery state after `sendMessage` failed. Once the platform accepted the
@@ -21,9 +36,15 @@ export function deliveryAfterError(
   kind: "no-reply" | "timeout" | "other",
   detail: string
 ): { delivery: "failed" | "no-reply"; error: string } {
-  if (kind === "no-reply") return { delivery: "no-reply", error: detail }
-  if (accepted) return { delivery: "no-reply", error: kind === "timeout" ? ACCEPTED_THEN_FAILED_TEXT : `${ACCEPTED_THEN_FAILED_TEXT}（${detail}）` }
-  return { delivery: "failed", error: detail }
+  if (kind === "no-reply") return { delivery: "no-reply", error: formatDeliveryError(detail, detail) }
+  if (SUPERSEDED_ERROR_RE.test(detail)) {
+    return accepted
+      ? { delivery: "no-reply", error: SUPERSEDED_REPLY_TEXT }
+      : { delivery: "failed", error: SUPERSEDED_SEND_TEXT }
+  }
+  const cleanDetail = formatDeliveryError(detail, detail)
+  if (accepted) return { delivery: "no-reply", error: kind === "timeout" ? ACCEPTED_THEN_FAILED_TEXT : `${ACCEPTED_THEN_FAILED_TEXT}（${cleanDetail}）` }
+  return { delivery: "failed", error: cleanDetail }
 }
 
 export const ATTACHMENTS_LOST_TEXT = "附件在重启后已不在内存中，请重新添加后再发送"
@@ -44,6 +65,23 @@ export function createInFlightSet(): { enter(id: string): boolean; leave(id: str
     },
     leave(id) {
       ids.delete(id)
+    }
+  }
+}
+
+/** Hold the send slot until the transport settles, including after a UI timeout. */
+export function createDeliveryAttempts() {
+  const attempts = new Map<string, symbol>()
+  return {
+    begin(key: string) {
+      if (attempts.has(key)) return
+      const id = Symbol()
+      attempts.set(key, id)
+      return id
+    },
+    isCurrent: (key: string, id: symbol) => attempts.get(key) === id,
+    finish(key: string, id: symbol) {
+      if (attempts.get(key) === id) attempts.delete(key)
     }
   }
 }
@@ -105,6 +143,10 @@ export function sanitizePersisted<
           changed = true
           return { ...m, delivery: "no-reply" as const, error: INTERRUPTED_REPLY_TEXT }
         }
+        if (m.delivery === "no-reply" && m.error === SEND_STILL_PENDING_TEXT) {
+          changed = true
+          return { ...m, error: INTERRUPTED_SEND_TEXT }
+        }
         if (m.delivery !== "sending") return m
         changed = true
         return { ...m, delivery: "failed" as const, error: INTERRUPTED_SEND_TEXT }
@@ -155,85 +197,117 @@ export function toPersistedMessages(
   return out
 }
 
-function compactPersistedEnvelope(rawJson: string, maxPerBot: number, dropLargeHtml: boolean): string | null {
+const QUOTA_FALLBACK_BYTES = 4 * 1024 * 1024
+const OMITTED_BODY = '[Message body omitted from local history]'
+
+function tryCompactWorkspace(rawJson: string, write: (value: string) => void): boolean {
   try {
     const parsed = JSON.parse(rawJson) as {
       state?: { messages?: Record<string, ChatMessage[]> }
       version?: number
     }
-    if (!parsed?.state?.messages || typeof parsed.state.messages !== "object") return null
-    const compacted: Record<string, ChatMessage[]> = {}
-    for (const [botId, list] of Object.entries(parsed.state.messages)) {
-      if (!Array.isArray(list)) continue
-      const sliced = list.length > maxPerBot ? list.slice(-maxPerBot) : list
-      compacted[botId] = dropLargeHtml
-        ? sliced.map((m) =>
-            m.richWidgets?.some((w) => w.kind === "html" && w.html.length > 8_192)
-              ? {
-                  ...m,
-                  richWidgets: m.richWidgets.filter(
-                    (w) => !(w.kind === "html" && w.html.length > 8_192)
-                  )
-                }
-              : m
-          )
-        : sliced
+    if (!parsed?.state?.messages || typeof parsed.state.messages !== 'object') return false
+    const histories = Object.entries(parsed.state.messages)
+    const limits = [
+      { count: Infinity, text: 64 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES },
+      { count: 120, text: 8 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES / 2 },
+      { count: 30, text: 2048, html: 8192, bytes: QUOTA_FALLBACK_BYTES / 4 },
+      { count: 30, text: 256, html: 0, bytes: 128 * 1024 },
+      { count: 1, text: 0, html: 0, bytes: 32 * 1024 },
+      { count: 0, text: 0, html: 0, bytes: QUOTA_FALLBACK_BYTES }
+    ]
+    for (const limit of limits) {
+      const messages: Record<string, ChatMessage[]> = {}
+      if (limit.count > 0) {
+        for (const [botId, list] of histories) {
+          if (!Array.isArray(list)) continue
+          messages[botId] = list.slice(-limit.count).map((m) => {
+            const rawText = typeof m.text === 'string' ? m.text : ''
+            return {
+              ...m,
+              text: rawText.length > limit.text ? `${OMITTED_BODY}\n${rawText.slice(0, limit.text)}` : rawText,
+              media: m.media?.filter((part) => !/^data:/i.test(part.path)),
+              richWidgets: m.richWidgets?.filter((w) => w.kind !== 'html' || w.html.length <= limit.html)
+            }
+          })
+        }
+      }
+      const value = JSON.stringify({ ...parsed, state: { ...parsed.state, messages } })
+      // Budget the entire serialized snapshot across bots, including JSON escaping.
+      if ((limit.count > 0 && value.length * 2 > limit.bytes) || value === rawJson) continue
+      try {
+        write(value)
+        return true
+      } catch {
+        /* try the next smaller snapshot */
+      }
     }
-    return JSON.stringify({
-      ...parsed,
-      state: { ...parsed.state, messages: compacted }
-    })
   } catch {
-    return null
+    /* The value is not a workspace snapshot. */
   }
+  return false
 }
 
 /**
- * localStorage that never throws out of zustand's `set()`. On quota exhaustion,
- * progressively compacts persisted message history (120 -> 30 + strip huge HTML)
- * so bots/accounts/groups/settings still persist cleanly instead of dropping saves.
+ * localStorage that never throws out of Zustand's writes. A deferred value
+ * lets the debounced path coalesce serialization as well as storage writes.
  */
 export function createSafeStorage(
   backing: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | undefined,
-  onError: (error: unknown) => void = () => undefined
-): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
-  return {
-    getItem: (name) => {
+  onError: (error: unknown) => void = () => undefined,
+  { debounceMs = 0 }: { debounceMs?: number } = {}
+) {
+  type Value = string | (() => string)
+  const pending = new Map<string, Value>()
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const write = (name: string, value: Value) => {
+    try {
+      const store = backing()
+      if (!store) return
+      const serialized = typeof value === 'string' ? value : value()
       try {
+        store.setItem(name, serialized)
+      } catch (error) {
+        const quota = error instanceof Error && (error.name === 'QuotaExceededError' || error.message.includes('QuotaExceededError'))
+        if (!quota || !tryCompactWorkspace(serialized, (snapshot) => store.setItem(name, snapshot))) throw error
+      }
+    } catch (error) {
+      onError(error)
+    }
+  }
+  const flush = () => {
+    clearTimeout(timer)
+    timer = undefined
+    for (const [name, value] of pending) {
+      pending.delete(name)
+      write(name, value)
+    }
+  }
+  return {
+    flush,
+    getItem: (name: string) => {
+      try {
+        const queued = pending.get(name)
+        if (queued !== undefined) {
+          pending.delete(name)
+          write(name, queued)
+        }
         return backing()?.getItem(name) ?? null
       } catch (error) {
         onError(error)
         return null
       }
     },
-    setItem: (name, value) => {
-      const store = backing()
-      if (!store) return
-      try {
-        store.setItem(name, value)
-      } catch (error) {
-        const tier1 = compactPersistedEnvelope(value, 120, false)
-        if (tier1) {
-          try {
-            store.setItem(name, tier1)
-            return
-          } catch {
-            /* try aggressive tier2 */
-          }
-        }
-        const tier2 = compactPersistedEnvelope(value, 30, true)
-        if (tier2) {
-          try {
-            store.setItem(name, tier2)
-            return
-          } catch {
-            /* fall through to onError */
-          }
-        }
-        onError(error)
-      }
+    setItem: (name: string, value: Value) => {
+      if (debounceMs <= 0) return write(name, value)
+      pending.set(name, value)
+      clearTimeout(timer)
+      timer = setTimeout(flush, debounceMs)
     },
-    removeItem: (name) => {
+    removeItem: (name: string) => {
+      pending.delete(name)
+      if (pending.size === 0) clearTimeout(timer)
       try {
         backing()?.removeItem(name)
       } catch (error) {
@@ -247,10 +321,10 @@ export function createSafeStorage(
  * A bot reply arrived: the newest user message still flagged `no-reply`
  * did get an answer after all.
  */
-export function clearNoReplyFlag(list: ChatMessage[]): ChatMessage[] {
+export function clearNoReplyFlag(list: ChatMessage[], accountId?: string): ChatMessage[] {
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]!
-    if (m.role !== "user") continue
+    if (m.role !== "user" || (accountId !== undefined && m.accountId !== accountId)) continue
     if (m.delivery !== "no-reply" && m.delivery !== "accepted") return list
     const next = list.slice()
     next[i] = { ...m, delivery: "sent", error: undefined }

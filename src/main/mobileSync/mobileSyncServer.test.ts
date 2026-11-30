@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
-import { describe, expect, it } from 'vitest'
-import { buildPairingUri, parsePairingUri, type MobileRelayCommand } from '@shared/mobileSync'
+import { once } from 'node:events'
+import { describe, expect, it, vi } from 'vitest'
+import { buildPairingUri, parsePairingUri, type MobileRelayCommand, type MobileSendCommand, type MobileSendResult } from '@shared/mobileSync'
 import {
   decryptAesGcmCombined,
   encryptAesGcmCombined,
@@ -56,6 +57,11 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
   it('pairs via QR token, decrypts direct Hermes creds, streams WS deltas, relays commands, and revokes devices', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botark-msync-'))
     const commands: MobileRelayCommand[] = []
+    const sends: MobileSendCommand[] = []
+    let markEntered!: () => void
+    let allowAck!: () => void
+    const entered = new Promise<void>((resolve) => { markEntered = resolve })
+    const acknowledge = new Promise<void>((resolve) => { allowAck = resolve })
     const srv = new MobileSyncServer({
       storePath: join(dir, 'devices.json'),
       defaultPort: 0,
@@ -69,7 +75,16 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
           displayName: 'Hermes Local'
         }
       ],
-      onCommand: (cmd) => commands.push(cmd)
+      onCommand: (cmd) => commands.push(cmd),
+      onSendMessage: async (cmd) => {
+        if (cmd.botId !== 'bot_1') return { ok: false, status: 404, message: 'Bot not found' }
+        if (cmd.clientMessageId === 'client-1') {
+          markEntered()
+          await acknowledge
+        }
+        sends.push(cmd)
+        return { ok: true, messageId: cmd.clientMessageId }
+      }
     })
 
     try {
@@ -84,6 +99,16 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       const ping = await fetch(`${base}/api/mobile/v1/ping`).then((r) => r.json() as Promise<Record<string, unknown>>)
       expect(ping['ok']).toBe(true)
       expect(ping['hostName']).toBe('Test-Mac')
+
+      for (const path of ['/', '/pair']) {
+        const response = await fetch(`${base}${path}`)
+        const html = await response.text()
+        expect(response.headers.get('cache-control')).toBe('no-store')
+        expect(html).toContain('BotArk Desktop settings')
+        expect(html).not.toContain('botark://pair')
+        expect(html).not.toContain(parsedUri.token)
+        expect(html).not.toContain(parsedUri.key)
+      }
 
       // 2. Push snapshot from Desktop
       srv.updateSnapshot({
@@ -191,22 +216,47 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
         text: 'Streaming to iPhone…'
       })
 
-      // 7. Send message from iOS -> relayed to Desktop onCommand
-      const sendRes = await fetch(`${base}/api/mobile/v1/bots/bot_1/send`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${pairJson.deviceToken}`
-        },
-        body: JSON.stringify({ text: 'Hello from iPhone!' })
-      })
-      expect(sendRes.status).toBe(200)
-      expect(commands).toContainEqual({
-        kind: 'sendMessage',
-        botId: 'bot_1',
-        text: 'Hello from iPhone!',
-        clientMessageId: undefined
-      })
+      // 7. Both companion apps use the same authenticated command routes.
+      const postCommand = (path: string, body?: Record<string, string>) =>
+        fetch(`${base}/api/mobile/v1/${path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${pairJson.deviceToken}`
+          },
+          body: body && JSON.stringify(body)
+        })
+      let completed = false
+      const sending = postCommand('bots/bot_1/send', { text: ' Hello! ', clientMessageId: 'client-1' })
+        .then((response) => { completed = true; return response })
+      await entered
+      const retry = postCommand('bots/bot_1/send', { text: 'Hello!', clientMessageId: 'client-1' })
+      try {
+        expect(completed).toBe(false)
+        expect((await postCommand('bots/bot_1/send', { text: 'Different', clientMessageId: 'client-1' })).status).toBe(409)
+      } finally {
+        allowAck()
+      }
+      const sendResponse = await sending
+      expect(sendResponse.status).toBe(200)
+      expect(await sendResponse.json()).toMatchObject({ ok: true, messageId: 'client-1' })
+      expect(await (await retry).json()).toMatchObject({ ok: true, messageId: 'client-1' })
+      expect(sends).toEqual([{ botId: 'bot_1', text: 'Hello!', clientMessageId: 'client-1' }])
+      expect((await postCommand('bots/missing/send', { text: 'Hi', clientMessageId: 'client-2' })).status).toBe(404)
+      expect((await postCommand('bots/bot_1/send', { text: 'Hi', clientMessageId: 'not valid' })).status).toBe(400)
+      expect((await postCommand('bots/bot_1/send', { text: 'Older client' })).status).toBe(200)
+      expect(sends[1]?.clientMessageId).toMatch(/^mobile_/)
+      expect((await postCommand('bots/bot_1/stop')).status).toBe(200)
+      expect((await postCommand('bots/bot_1/new-session')).status).toBe(200)
+      expect((await postCommand('approvals/acc_h1/request%2Fone', {
+        platformId: 'hermes',
+        decision: 'allow_once'
+      })).status).toBe(200)
+      expect(commands).toEqual([
+        { kind: 'stopGeneration', botId: 'bot_1' },
+        { kind: 'newSession', botId: 'bot_1' },
+        { kind: 'decideApproval', accountId: 'acc_h1', platformId: 'hermes', approvalId: 'request/one', decision: 'allow_once' }
+      ])
 
       // 8. Export offline AirDrop encrypted bundle and verify decryption
       const bundle = srv.createOfflineEncryptedBundle()
@@ -231,4 +281,115 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('serializes overlapping starts and stops and closes the listener', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0 })
+    try {
+      const startA = server.start()
+      const startB = server.start()
+      const stop = server.stop()
+      const [a, b, stopped] = await Promise.all([startA, startB, stop])
+      expect(a.port).toBeGreaterThan(0)
+      expect(b.port).toBe(a.port)
+      expect(stopped).toMatchObject({ running: false, port: null, pairUri: null })
+      await expect(fetch(`http://127.0.0.1:${a.port}/api/mobile/v1/ping`)).rejects.toThrow()
+      const stoppingAgain = server.stop()
+      const restarted = server.start()
+      expect((await stoppingAgain).running).toBe(false)
+      expect((await restarted).running).toBe(true)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('preserves an in-flight send after an HTTP timeout and checks attachment bytes on retry', async () => {
+    let acknowledge!: (value: MobileSendResult) => void
+    const onSendMessage = vi.fn(() => new Promise<MobileSendResult>((resolve) => { acknowledge = resolve }))
+    const server = new MobileSyncServer({ defaultPort: 0, onSendMessage, sendAckTimeoutMs: 40 })
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      const send = (data: string) => fetch(`${base}/api/mobile/v1/bots/bot/send`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${deviceToken}` },
+        body: JSON.stringify({
+          text: '', clientMessageId: 'retry-id',
+          attachments: [{ name: 'file.txt', mimeType: 'text/plain', dataUrl: `data:text/plain;base64,${data}` }]
+        })
+      })
+      expect((await send('YQ==')).status).toBe(503)
+      expect((await send('Yg==')).status).toBe(409)
+      acknowledge({ ok: true, messageId: 'retry-id' })
+      expect(await (await send('YQ==')).json()).toMatchObject({ ok: true, messageId: 'retry-id' })
+      expect(onSendMessage).toHaveBeenCalledTimes(1)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('joins with one fresh snapshot and drops a socket that stops answering pings', async () => {
+    let refresh!: () => void
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      heartbeatIntervalMs: 100,
+      refreshSnapshot: async () => refresh()
+    })
+    let healthy: WebSocket | undefined
+    let stale: WebSocket | undefined
+    try {
+      refresh = () => undefined
+      const { base, deviceToken } = await pairTestDevice(server)
+      refresh = () => server.updateSnapshot({
+        version: 1, updatedAtMs: 0, hostName: '', selectedBotId: 'current-bot',
+        groups: [], bots: [], accounts: {}, messages: {}, approvals: {}
+      }, false)
+      const url = `${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}`
+      healthy = new WebSocket(url)
+      const healthyMessages = vi.fn()
+      healthy.on('message', healthyMessages)
+      const [snapshot] = await once(healthy, 'message')
+      expect(JSON.parse(String(snapshot))).toMatchObject({ type: 'snapshot', snapshot: { selectedBotId: 'current-bot' } })
+
+      stale = new WebSocket(url, { autoPong: false })
+      await once(stale, 'close')
+      expect(healthy.readyState).toBe(WebSocket.OPEN)
+      expect(healthyMessages).toHaveBeenCalledTimes(1)
+    } finally {
+      healthy?.terminate()
+      stale?.terminate()
+      await server.stop()
+    }
+  })
+
+  it('drops a client whose queued writes exceed the backpressure limit', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0 })
+    let socket: WebSocket | undefined
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}`)
+      await once(socket, 'message')
+      const queuedBytes = vi.spyOn(WebSocket.prototype, 'bufferedAmount', 'get').mockReturnValue(16 * 1024 * 1024)
+      const closed = once(socket, 'close')
+      try {
+        server.broadcastLiveEvent({ type: 'typing', botId: 'bot', isTyping: true })
+        await closed
+      } finally {
+        queuedBytes.mockRestore()
+      }
+      expect(server.getState().devices[0]?.connected).toBe(false)
+    } finally {
+      socket?.terminate()
+      await server.stop()
+    }
+  })
 })
+
+async function pairTestDevice(server: MobileSyncServer): Promise<{ base: string; deviceToken: string }> {
+  const { port, pairUri } = await server.start()
+  const base = `http://127.0.0.1:${port}`
+  const response = await fetch(`${base}/api/mobile/v1/pair`, {
+    method: 'POST', body: JSON.stringify({ pairToken: parsePairingUri(pairUri!)?.token })
+  })
+  expect(response.status).toBe(200)
+  const { deviceToken } = await response.json() as { deviceToken: string }
+  return { base, deviceToken }
+}

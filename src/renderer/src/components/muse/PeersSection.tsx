@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { asObj, str } from '@shared/parse'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { TextInput } from '@/components/ui/Field'
+import { Select } from '@/components/ui/Select'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { cleanSidebarError, isIncompatibleApiError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -63,21 +67,10 @@ type PeersStatus = {
   raw: Record<string, unknown>
 }
 
-function asObj(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
-}
-
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : v == null ? '' : String(v)
-}
-
 function parseStatus(raw: unknown): PeersStatus {
   const root = asObj(raw) || {}
   const nested = asObj(root['status']) || asObj(root['result']) || root
-  const supported =
-    nested['supported'] === true ||
-    nested['availability'] === 'enabled' ||
-    nested['availability'] === 'available'
+  const availability = str(nested['availability'])
   const opsRaw = nested['allowed_operations'] ?? nested['allowedOperations']
   const allowedOperations = Array.isArray(opsRaw) ? opsRaw.map((x) => str(x)).filter(Boolean) : []
   const presetsRaw = nested['trust_presets'] ?? nested['trustPresets']
@@ -85,8 +78,9 @@ function parseStatus(raw: unknown): PeersStatus {
     ? presetsRaw.map((x) => (typeof x === 'string' ? x : str(asObj(x)?.['id'] ?? asObj(x)?.['name']))).filter(Boolean)
     : ['restricted', 'collaborator', 'trusted']
   return {
-    supported: supported || allowedOperations.length > 0 || Object.keys(nested).length > 0,
-    availability: str(nested['availability']) || undefined,
+    supported: typeof nested['supported'] === 'boolean' ? nested['supported'] :
+      !/disabled|unavailable|unsupported/i.test(availability) && Object.keys(nested).length > 0,
+    availability: availability || undefined,
     chatPairing: Boolean(nested['chat_pairing'] ?? nested['chatPairing']),
     allowedOperations,
     trustPresets: trustPresets.length ? trustPresets : ['restricted', 'collaborator', 'trusted'],
@@ -274,27 +268,50 @@ function can(ops: string[], name: string): boolean {
   return ops.includes(name)
 }
 
-/**
- * Trusted Network (peers.*) — Members tab.
- * Complete coverage: status, list, update (trust_preset), reset_conversation,
- * rules (list/set/delete), invites (create/list/open/accept/revoke/inbox.deliver),
- * inbox (list/decline/accept), requests (list/sas/sas.confirm), activity (list/dismiss),
- * grants.list, and cross-account local pairing helper.
- */
+async function readPeers(accountId: string) {
+  const muse = getBridge()?.muse
+  if (!muse?.rpc) return null
+  const st = parseStatus(await muse.rpc({ accountId, method: 'peers.status', params: {} }))
+  if (!st.supported) return null
+  const ops = st.allowedOperations
+  const [contacts, invites, inbox, requests, activities, grants] = await Promise.all([
+    can(ops, 'list_contacts') ? muse.rpc({ accountId, method: 'peers.list', params: {} }).then(parseContacts).catch(() => []) : [],
+    can(ops, 'list_invitations') ? muse.rpc({ accountId, method: 'peers.invites.list', params: {} }).then(parseInvites).catch(() => []) : [],
+    can(ops, 'list_invitations') || can(ops, 'accept_invitation')
+      ? muse.rpc({ accountId, method: 'peers.inbox.list', params: {} }).then(parseInbox).catch(() => []) : [],
+    can(ops, 'list_requests') ? muse.rpc({ accountId, method: 'peers.requests.list', params: {} }).then(parseRequests).catch(() => []) : [],
+    muse.rpc({ accountId, method: 'peers.activity.list', params: { limit: 20 } }).then(parseActivities).catch(() => []),
+    muse.rpc({ accountId, method: 'grants.list', params: {} }).then(parseGrants).catch(() => [])
+  ])
+  return { st, contacts, invites, inbox, requests, activities, grants }
+}
+
+const peerReads = new Map<string, ReturnType<typeof readPeers>>()
+
+function loadPeers(accountId: string, fresh: boolean) {
+  const existing = peerReads.get(accountId)
+  if (existing && !fresh) return existing
+  const request = readPeers(accountId).finally(() => {
+    if (peerReads.get(accountId) === request) peerReads.delete(accountId)
+  })
+  peerReads.set(accountId, request)
+  return request
+}
+
 export function PeersSection({ accountId }: { accountId: string }) {
-  const status = useBotStore((s) => s.accounts[accountId]?.status)
+  return <AccountPeersSection key={accountId} accountId={accountId} />
+}
+
+function AccountPeersSection({ accountId }: { accountId: string }) {
+  useDesktopLocale()
+  const connected = useBotStore((s) => isOnlineAccountStatus(s.accounts[accountId]?.status))
   const allAccounts = useBotStore((s) => s.accounts)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
   const [hint, setHint] = useState<string>()
   const [unavailable, setUnavailable] = useState(false)
-  const [peersStatus, setPeersStatus] = useState<PeersStatus | null>(null)
-  const [contacts, setContacts] = useState<PeerContact[]>([])
-  const [invites, setInvites] = useState<PeerInvite[]>([])
-  const [inbox, setInbox] = useState<PeerInbox[]>([])
-  const [requests, setRequests] = useState<PeerRequest[]>([])
-  const [activities, setActivities] = useState<PeerActivityItem[]>([])
-  const [grants, setGrants] = useState<PeerGrant[]>([])
+  const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof readPeers>>>(null)
+  const { st: peersStatus, contacts = [], invites = [], inbox = [], requests = [], activities = [], grants = [] } = snapshot ?? {}
   const [selectedPeerForRules, setSelectedPeerForRules] = useState<string | null>(null)
   const [peerRules, setPeerRules] = useState<PeerRule[]>([])
   const [newRuleText, setNewRuleText] = useState('')
@@ -308,73 +325,45 @@ export function PeersSection({ accountId }: { accountId: string }) {
     (a) => a.platformId === 'meta-muse' && a.id !== accountId && a.status !== 'offline'
   )
 
-  const refresh = useCallback(async () => {
-    const muse = getBridge()?.muse
-    if (!muse?.rpc) {
-      setUnavailable(true)
-      return
-    }
+  const request = useRef(0)
+  const rulesRequest = useRef(0)
+  const selectedRules = useRef<string | null>(null)
+  const mounted = useRef(false)
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const refresh = useCallback(async (fresh = false) => {
+    if (!mounted.current) return
+    const version = ++request.current
+    const current = () => mounted.current && version === request.current
     setLoading(true)
     setError(undefined)
-    setHint(undefined)
     try {
-      let stRaw: unknown
-      try {
-        stRaw = await muse.rpc({ accountId, method: 'peers.status', params: {} })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        if (/404|not.?found|unsupported|unknown.?method|class/i.test(msg)) {
-          setUnavailable(true)
-          setPeersStatus(null)
-          setContacts([])
-          setInvites([])
-          setInbox([])
-          setRequests([])
-          return
-        }
-        throw err
-      }
-      const st = parseStatus(stRaw)
-      setPeersStatus(st)
-      if (st.supported === false && st.availability && /disabled|unavailable|unsupported/i.test(st.availability)) {
-        setUnavailable(true)
-        return
-      }
-      setUnavailable(false)
-      const ops = st.allowedOperations
-      const [cRaw, iRaw, inRaw, rRaw, actRaw, grRaw] = await Promise.all([
-        can(ops, 'list_contacts')
-          ? muse.rpc({ accountId, method: 'peers.list', params: {} }).catch(() => null)
-          : Promise.resolve(null),
-        can(ops, 'list_invitations')
-          ? muse.rpc({ accountId, method: 'peers.invites.list', params: {} }).catch(() => null)
-          : Promise.resolve(null),
-        can(ops, 'list_invitations') || can(ops, 'accept_invitation')
-          ? muse.rpc({ accountId, method: 'peers.inbox.list', params: {} }).catch(() => null)
-          : Promise.resolve(null),
-        can(ops, 'list_requests')
-          ? muse.rpc({ accountId, method: 'peers.requests.list', params: {} }).catch(() => null)
-          : Promise.resolve(null),
-        muse.rpc({ accountId, method: 'peers.activity.list', params: { limit: 20 } }).catch(() => null),
-        muse.rpc({ accountId, method: 'grants.list', params: {} }).catch(() => null)
-      ])
-      setContacts(cRaw ? parseContacts(cRaw) : [])
-      setInvites(iRaw ? parseInvites(iRaw) : [])
-      setInbox(inRaw ? parseInbox(inRaw) : [])
-      setRequests(rRaw ? parseRequests(rRaw) : [])
-      setActivities(actRaw ? parseActivities(actRaw) : [])
-      setGrants(grRaw ? parseGrants(grRaw) : [])
+      const result = await loadPeers(accountId, fresh)
+      if (!current()) return
+      setSnapshot(result)
+      setUnavailable(!result)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (!current()) return
+      setSnapshot(null)
+      if (!isIncompatibleApiError(err)) setError(cleanSidebarError(err))
       setUnavailable(true)
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
   }, [accountId])
 
   useEffect(() => {
-    if (status === 'online' || status === 'busy' || status === 'attention') void refresh()
-  }, [refresh, status])
+    if (connected) void refresh()
+    else {
+      setSnapshot(null)
+      setLoading(false)
+    }
+    return () => { request.current++ }
+  }, [connected, refresh])
 
   const run = async (key: string, fn: () => Promise<void>) => {
     setBusy(key)
@@ -382,11 +371,11 @@ export function PeersSection({ accountId }: { accountId: string }) {
     setHint(undefined)
     try {
       await fn()
-      await refresh()
+      if (mounted.current) await refresh(true)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(undefined)
+      if (mounted.current) setBusy(undefined)
     }
   }
 
@@ -396,6 +385,7 @@ export function PeersSection({ accountId }: { accountId: string }) {
       if (!muse?.rpc) return
       const raw = await muse.rpc({ accountId, method: 'peers.invites.create', params: {} })
       const o = asObj(raw) || {}
+      if (!mounted.current) return
       const frag = str(o['fragment'])
       const inviteId = str(o['invite_id_b64'] || o['invite_id'] || o['inviteId'])
       setHint(
@@ -431,7 +421,7 @@ export function PeersSection({ accountId }: { accountId: string }) {
           expires_at: inv.expiresAtMs ?? Date.now() + 86_400_000
         }
       })
-      setHint('已投递到目标账号收件箱 — 请切换到该账号点击接受')
+      setHint(desktopCopy("已投递到目标账号收件箱 — 请切换到该账号点击接受", "Sent to the target inbox. Switch accounts to accept it."))
     })
 
   const revokeInvite = (inviteId: string) =>
@@ -528,20 +518,21 @@ export function PeersSection({ accountId }: { accountId: string }) {
       setHint(t('Peer conversation reset'))
     })
 
-  const loadPeerRules = async (museId: string) => {
-    if (selectedPeerForRules === museId) {
-      setSelectedPeerForRules(null)
-      return
-    }
+  const refreshPeerRules = async (museId: string) => {
     const muse = getBridge()?.muse
-    if (!muse?.rpc) return
-    setSelectedPeerForRules(museId)
-    try {
-      const raw = await muse.rpc({ accountId, method: 'peers.rules.list', params: { muse_id: museId } })
-      setPeerRules(parseRules(raw))
-    } catch {
-      setPeerRules([])
-    }
+    if (!mounted.current || selectedRules.current !== museId || !muse?.rpc) return
+    const version = ++rulesRequest.current
+    const raw = await muse.rpc({ accountId, method: 'peers.rules.list', params: { muse_id: museId } }).catch(() => null)
+    if (mounted.current && version === rulesRequest.current && selectedRules.current === museId) setPeerRules(parseRules(raw))
+  }
+
+  const loadPeerRules = (museId: string) => {
+    const next = selectedRules.current === museId ? null : museId
+    selectedRules.current = next
+    setSelectedPeerForRules(next)
+    setPeerRules([])
+    rulesRequest.current++
+    if (next) void refreshPeerRules(next)
   }
 
   const addPeerRule = (museId: string) =>
@@ -554,8 +545,7 @@ export function PeersSection({ accountId }: { accountId: string }) {
         params: { muse_id: museId, instruction: newRuleText.trim(), rule: newRuleText.trim() }
       })
       setNewRuleText('')
-      const raw = await muse.rpc({ accountId, method: 'peers.rules.list', params: { muse_id: museId } })
-      setPeerRules(parseRules(raw))
+      await refreshPeerRules(museId)
     })
 
   const deletePeerRule = (museId: string, ruleId: string) =>
@@ -567,8 +557,7 @@ export function PeersSection({ accountId }: { accountId: string }) {
         method: 'peers.rules.delete',
         params: { muse_id: museId, rule_id: ruleId }
       })
-      const raw = await muse.rpc({ accountId, method: 'peers.rules.list', params: { muse_id: museId } })
-      setPeerRules(parseRules(raw))
+      await refreshPeerRules(museId)
     })
 
   const dismissActivity = (activityId: string) =>
@@ -612,8 +601,8 @@ export function PeersSection({ accountId }: { accountId: string }) {
       count={contacts.length || undefined}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
-      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
-      {hint && <p className="pb-1 text-[12px] text-ink-secondary">{hint}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
+      {hint && <p className="pb-1 text-[12px] text-ink-secondary">{desktopNotice(hint)}</p>}
       {sasCode && (
         <p className="mb-2 rounded-lg bg-sunken px-2.5 py-2 font-mono text-[13px] text-ink">{sasCode}</p>
       )}
@@ -639,34 +628,29 @@ export function PeersSection({ accountId }: { accountId: string }) {
                           {p.trustPreset ? ` · ${p.trustPreset}` : ''}
                         </span>
                       </span>
-                      <select
-                        value={p.trustPreset ?? ''}
-                        onChange={(e) => {
-                          if (e.target.value) updateTrustPreset(p, e.target.value)
-                        }}
+                      <Select
+                        size="xs"
+                        variant="pill"
                         aria-label="Trust preset"
-                        className="rounded border border-line bg-canvas px-1.5 py-0.5 text-[11px] text-ink"
-                      >
-                        <option value="">{p.trustPreset || 'trust…'}</option>
-                        {presets.map((pr) => (
-                          <option key={pr} value={pr}>
-                            {pr}
-                          </option>
-                        ))}
-                      </select>
+                        value={p.trustPreset ?? ''}
+                        placeholder={p.trustPreset || 'trust…'}
+                        onValueChange={(next) => {
+                          if (next) updateTrustPreset(p, next)
+                        }}
+                        className="w-28 shrink-0"
+                        options={presets.map((pr) => ({ value: pr, label: pr }))}
+                      />
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-1">
                       <Button size="sm" variant="ghost" onClick={() => void loadPeerRules(p.museId)}>
-                        {selectedPeerForRules === p.museId ? '收起规则' : '规则'}
+                        {selectedPeerForRules === p.museId ? desktopCopy("收起规则", "Hide rules") : desktopCopy("规则", "Rule")}
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
                         disabled={Boolean(busy)}
                         onClick={() => resetPeerConversation(p)}
-                      >
-                        重置对话
-                      </Button>
+                      >{desktopCopy("重置对话", "Reset conversation")}</Button>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -682,16 +666,14 @@ export function PeersSection({ accountId }: { accountId: string }) {
                           <TextInput
                             value={newRuleText}
                             onChange={(e) => setNewRuleText(e.target.value)}
-                            placeholder="添加针对该联系人的指令规则…"
+                            placeholder={desktopCopy("添加针对该联系人的指令规则…", "Add instructions for this contact…")}
                             aria-label="Peer rule"
                             className="h-6 flex-1 text-[11px]"
                           />
-                          <Button size="sm" onClick={() => addPeerRule(p.museId)}>
-                            添加
-                          </Button>
+                          <Button size="sm" onClick={() => addPeerRule(p.museId)}>{desktopCopy("添加", "Add")}</Button>
                         </div>
                         {peerRules.length === 0 ? (
-                          <p className="text-ink-muted">暂无特定规则</p>
+                          <p className="text-ink-muted">{desktopCopy("暂无特定规则", "No rules for this contact")}</p>
                         ) : (
                           <ul className="flex flex-col gap-1">
                             {peerRules.map((r) => (
@@ -701,9 +683,7 @@ export function PeersSection({ accountId }: { accountId: string }) {
                                   type="button"
                                   onClick={() => deletePeerRule(p.museId, r.id)}
                                   className="text-status-error hover:underline"
-                                >
-                                  删除
-                                </button>
+                                >{desktopCopy("删除", "Delete")}</button>
                               </li>
                             ))}
                           </ul>
@@ -749,25 +729,22 @@ export function PeersSection({ accountId }: { accountId: string }) {
                     </div>
                     {inv.inviteB64 && otherMuseAccounts.length > 0 && (
                       <div className="flex items-center gap-1.5 border-t border-line pt-1.5">
-                        <select
+                        <Select
+                          size="xs"
                           value={targetAccountId}
-                          onChange={(e) => setTargetAccountId(e.target.value)}
-                          className="min-w-0 flex-1 rounded border border-line bg-canvas px-1.5 py-0.5 text-[11px] text-ink"
-                        >
-                          <option value="">选择本机其它 Muse 账号投递…</option>
-                          {otherMuseAccounts.map((acc) => (
-                            <option key={acc.id} value={acc.id}>
-                              {acc.displayName} ({acc.handle})
-                            </option>
-                          ))}
-                        </select>
+                          placeholder={desktopCopy("选择本机其它 Muse 账号投递…", "Send to another local Muse account…")}
+                          onValueChange={(next) => setTargetAccountId(next)}
+                          className="flex-1"
+                          options={otherMuseAccounts.map((acc) => ({
+                            value: acc.id,
+                            label: `${acc.displayName} (${acc.handle})`
+                          }))}
+                        />
                         <Button
                           size="sm"
                           disabled={!targetAccountId || Boolean(busy)}
                           onClick={() => deliverInviteToOtherAccount(inv, targetAccountId)}
-                        >
-                          投递收件箱
-                        </Button>
+                        >{desktopCopy("投递收件箱", "Send to inbox")}</Button>
                       </div>
                     )}
                   </li>

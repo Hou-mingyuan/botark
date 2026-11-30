@@ -1,9 +1,15 @@
+import { PinnedRoomsList, RoomList } from '@/rooms/RoomSidebarList'
 import { type KeyboardEvent } from 'react'
-import { PanelLeft, Plus, QrCode, Search, Settings, Sparkles } from 'lucide-react'
-import { hasSeenOnboarding } from '@/components/onboarding/OnboardingGuide'
+import { Plus, Search, Settings } from 'lucide-react'
+import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
+import {
+  ArkDrawerToggleSvg,
+  ArkMobileLinkSvg,
+  ArkPromptSparkSvg
+} from '@/components/ui/ArkGlyphs'
 import { GrokBotMark } from '@/components/ui/GrokBotMark'
 import { IconButton } from '@/components/ui/IconButton'
-import { t } from '@/lib/i18n'
+import { t, useT } from '@/lib/i18n'
 import { runtimePlatform } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -23,6 +29,7 @@ function BrandMark() {
 }
 
 export function Sidebar({ onAddBot }: SidebarProps) {
+  const tr = useT()
   const openPalette = useBotStore((s) => s.openPalette)
   const sidebarCollapsed = useBotStore((s) => s.sidebarCollapsed)
   const toggleSidebarCollapsed = useBotStore((s) => s.toggleSidebarCollapsed)
@@ -42,11 +49,16 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         ? 'grok-accounts'
         : selectedPlatformId === 'hark'
           ? 'hark-accounts'
+          : selectedPlatformId === 'gemini' ? 'gemini-accounts'
           : selectedPlatformId === 'hermes'
             ? 'hermes-accounts'
             : selectedPlatformId === 'antigravity'
               ? 'antigravity-accounts'
-              : 'muse-accounts'
+              : selectedPlatformId === 'cue'
+                ? 'cue-accounts'
+                : selectedPlatformId === 'ds-bot'
+                  ? 'ds-bot-accounts'
+                  : 'muse-accounts'
 
   // Typing while the sidebar has focus starts a search.
   const typeToSearch = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -62,7 +74,9 @@ export function Sidebar({ onAddBot }: SidebarProps) {
       <div className="flex min-h-0 flex-1 flex-col items-center" onKeyDown={typeToSearch}>
         <div className="drag-region h-[42px] w-full shrink-0" />
         <div className="flex min-h-0 w-full flex-1 flex-col items-center px-1.5 pt-1 pb-2">
+          <PinnedRoomsList compact />
           <BotList />
+          <RoomList compact />
         </div>
         <div className="no-drag flex shrink-0 flex-col items-center gap-1.5 pb-3 pt-1">
           <IconButton
@@ -70,7 +84,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             label={t('Expand sidebar')}
             onClick={toggleSidebarCollapsed}
           >
-            <PanelLeft />
+            <ArkDrawerToggleSvg side="left" />
           </IconButton>
           <IconButton round label={t('New bot')} shortcut={shortcutLabel('N')} onClick={onAddBot}>
             <Plus />
@@ -79,10 +93,10 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             <IconButton
               round
               active={onboardingOpen}
-              label="打开操作指南"
+              label={tr("Open onboarding guide")}
               onClick={() => setOnboardingOpen(true)}
             >
-              <Sparkles />
+              <ArkPromptSparkSvg />
             </IconButton>
             {unseenGuide && (
               <span
@@ -94,7 +108,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
           <IconButton
             round
             active={settingsOpen}
-            label="设置与账号"
+            label={tr("Settings & accounts")}
             onClick={() => setSettingsOpen(!settingsOpen)}
           >
             <Settings />
@@ -118,7 +132,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             label={t('Collapse sidebar')}
             onClick={toggleSidebarCollapsed}
           >
-            <PanelLeft />
+            <ArkDrawerToggleSvg side="left" active />
           </IconButton>
           <IconButton round label={t('Search')} shortcut={shortcutLabel('K')} onClick={() => openPalette()}>
             <Search />
@@ -130,7 +144,9 @@ export function Sidebar({ onAddBot }: SidebarProps) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col px-2 pt-0.5 pb-2">
+        <PinnedRoomsList />
         <BotList />
+        <RoomList />
       </div>
 
       <footer className="no-drag flex shrink-0 items-center justify-between gap-1.5 border-t border-ink/[0.06] px-2.5 py-2">
@@ -144,25 +160,25 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         >
           <BrandMark />
           <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight text-ink">
-            设置与账号
+            {tr("Settings & accounts")}
           </span>
           <Settings className="size-4 shrink-0 text-ink-secondary" aria-hidden />
         </button>
         <IconButton
           round
-          label="iOS 扫码同步"
+          label={tr("Mobile sync")}
           onClick={() => setSettingsOpen(true, 'mobile-sync')}
         >
-          <QrCode />
+          <ArkMobileLinkSvg />
         </IconButton>
         <span className="relative shrink-0">
           <IconButton
             round
             active={onboardingOpen}
-            label="打开操作指南"
+            label={tr("Open onboarding guide")}
             onClick={() => setOnboardingOpen(true)}
           >
-            <Sparkles />
+            <ArkPromptSparkSvg />
           </IconButton>
           {unseenGuide && (
             <span

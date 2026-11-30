@@ -1,101 +1,86 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { setTimeout as delayDotRequest } from 'node:timers/promises'
 import WebSocket from 'ws'
+import { resolveDotTarget, type DotTarget } from '@shared/dotTarget'
+import type { MuseRichWidgetView, MuseToolCallView } from '@shared/ipc'
+import { asObj } from '@shared/parse'
+import { inferMediaMime } from '../mediaMime'
 import { proxyFetch, proxyWsAgent } from '../proxyTransport'
-import { readJsonFile } from '../jsonFile'
-import { requireValidProxyUrl } from '../proxyUrl'
-import { applyProxyToPartition, loadAccountProxyUrl, ProxyConfigUnreadableError } from '../muse/accountProxy'
-import type {
-  DotAuthStatus,
-  MuseMediaPartView,
-  MuseRichWidgetView,
-  MuseToolCallView
-} from '@shared/ipc'
+import {
+  advanceDotTargetGeneration,
+  DOT_ORIGIN,
+  DotApiError,
+  dotAppServerProtocols,
+  dotClientHeaders,
+  dotFileHeaders,
+  dotSessionHeaders,
+  dotSocketHeaders,
+  ensureValidDotAccount,
+  getDotCredentialRevision,
+  getDotTargetGeneration,
+  getStoredDotAccount,
+  isEphemeralRoomTurnBotId,
+  patchStoredDotAccount,
+  refreshDotAccessToken,
+  requireCredentialRevision,
+  requireTargetGeneration,
+  resolveDotProxyUrl,
+  setDotAccountLifecycle,
+  waitForDotRequest,
+  type DotStoredAccount
+} from './dotAuth'
+import {
+  dotApiErrorDetail,
+  dotSnapshotGoal,
+  findDotLibraryFile,
+  findDotRoomAttachment,
+  formatDotMemorySnapshot,
+  isDotAckMessage,
+  messageSignature,
+  normalizeCalpicoRoomEvent,
+  normalizeDotDownloadedFile,
+  normalizeDotNativeTool,
+  normalizeDotProfile,
+  normalizeDotProfiles,
+  normalizeDotThreadBusy,
+  normalizeRoomHistory,
+  normalizeRoomMessage,
+  parseCelsiusMessage,
+  parseDotJson,
+  parseDotJsonObject,
+  parseDotSseLine,
+  type DotMemorySnapshotResult,
+  type DotProfile,
+  type DotRoomMessage
+} from './dotNormalizers'
 
-export const DOT_ORIGIN = 'https://chatgpt.com'
+export {
+  clearAllStoredDotAccounts,
+  clearStoredDotAccount,
+  decodeChatGptJwt,
+  DOT_CODEX_CLIENT_ID,
+  DOT_OAUTH_TOKEN_URL,
+  DOT_ORIGIN,
+  DotApiError,
+  ensureValidDotAccount,
+  getDotAuthStatus,
+  getDotCredentialRevision,
+  getDotTargetGeneration,
+  getStoredDotAccount,
+  importDotCredentialsFromRaw,
+  isEphemeralRoomTurnBotId,
+  listStoredDotAccounts,
+  patchStoredDotAccount,
+  refreshDotAccessToken,
+  trySyncFromElectronPartition,
+  upsertDotCredentials
+} from './dotAuth'
+export type { DecodedChatGptJwt, DotStoredAccount } from './dotAuth'
+export { dotAttachmentsToMedia, inferDotFileMimeType, isDotAckMessage, normalizeRoomMessage } from './dotNormalizers'
+export type { DotMemorySnapshotResult, DotProfile, DotRoomAttachment, DotRoomMessage } from './dotNormalizers'
+
 export const DOT_API_BASE = 'https://chatgpt.com/backend-api'
-export const DOT_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token'
-export const DOT_CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 export const DOT_APP_SERVER_WS_URL = 'wss://codex-cloud-backend.chatgpt.com/'
-
-const CHROME_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36'
-
-export class DotApiError extends Error {
-  readonly status: number
-  readonly body: unknown
-
-  constructor(status: number, message: string, body?: unknown) {
-    super(message)
-    this.name = 'DotApiError'
-    this.status = status
-    this.body = body
-  }
-}
-
-export interface DotStoredAccount {
-  accountId: string
-  accessToken: string
-  refreshToken?: string
-  clientId?: string
-  deviceId?: string
-  chatgptAccountId: string
-  chatgptUserId?: string
-  email?: string
-  displayName?: string
-  planType?: string
-  expiresAtMs?: number
-  proxyUrl?: string
-  activeDotId?: string
-  roomId?: string
-  threadId?: string
-  botId?: string
-  mode?: 'dot' | 'native'
-  model?: string
-  effort?: string
-  updatedAtMs: number
-}
-
-export interface DotProfile {
-  id: string
-  displayName: string
-  avatarType?: string | null
-  avatarUrl?: string | null
-  color?: string | null
-  aeonKind?: string
-  isPrimary?: boolean
-  scope?: string
-  messagingRoomId: string
-  activeRootThreadId: string
-  status: string
-  isPaused?: boolean
-  lastCheckInAt?: string | null
-  createdAt?: string
-  updatedAt?: string
-}
-
-export interface DotRoomAttachment {
-  attachmentId: string
-  type: string
-  fileId?: string
-  name?: string
-  mimeType?: string
-  downloadUrl?: string
-}
-
-export interface DotRoomMessage {
-  id: string
-  roomId: string
-  role: 'user' | 'bot'
-  accountUserId: string
-  text: string
-  createdAtMs: number
-  turnTrigger?: string
-  threadTurnId?: string
-  attachments?: DotRoomAttachment[]
-}
 
 export type DotRealtimeCallback = (
   event:
@@ -103,8 +88,8 @@ export type DotRealtimeCallback = (
         type: 'message'
         accountId: string
         botId?: string
-        dotId?: string
-        roomId: string
+        target: DotRoomTarget
+        turnId?: string
         message: DotRoomMessage
         done: boolean
       }
@@ -112,8 +97,8 @@ export type DotRealtimeCallback = (
         type: 'activity'
         accountId: string
         botId?: string
-        dotId?: string
-        roomId: string
+        target: DotRoomTarget
+        turnId?: string
         code: string
         text?: string
         busy: boolean
@@ -137,741 +122,26 @@ function emitRealtime(event: Parameters<DotRealtimeCallback>[0]): void {
   }
 }
 
-function resolveStorePath(): string {
-  try {
-    // Allow running in both Electron main process and standalone Node tests
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
-    if (electron?.app?.getPath) {
-      return join(electron.app.getPath('userData'), 'dot-accounts.json')
-    }
-  } catch {
-    /* standalone node */
-  }
-  if (process.platform === 'darwin') {
-    const legacy = join(homedir(), 'Library', 'Application Support', 'bothub', 'dot-accounts.json')
-    const next = join(homedir(), 'Library', 'Application Support', 'botark', 'dot-accounts.json')
-    return !existsSync(next) && existsSync(legacy) ? legacy : next
-  }
-  const legacyDot = join(homedir(), '.bothub', 'dot-accounts.json')
-  const nextDot = join(homedir(), '.botark', 'dot-accounts.json')
-  return !existsSync(nextDot) && existsSync(legacyDot) ? legacyDot : nextDot
-}
-
-const accountStore = new Map<string, DotStoredAccount>()
-/**
- * Entries whose tokens could not be decrypted right now (Keychain denied,
- * safeStorage not ready). They are written back untouched; dropping them
- * made the next save delete those accounts for good.
- */
-const unreadableEntries = new Map<string, PersistedDotAccount>()
-let storeLoaded = false
-/** Last load threw (file locked): saving now would drop every account. */
-let storeLoadFailed = false
-
-interface PersistedDotAccount extends Omit<DotStoredAccount, 'accessToken' | 'refreshToken'> {
-  accessToken?: string
-  refreshToken?: string
-  encTokens?: string
-}
-
-function getSafeStorage(): {
-  ss: typeof import('electron').safeStorage | null
-  inElectron: boolean
-} {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
-    const inElectron = Boolean(electron?.app?.getPath)
-    if (electron?.safeStorage?.isEncryptionAvailable?.()) {
-      return { ss: electron.safeStorage, inElectron }
-    }
-    return { ss: null, inElectron }
-  } catch {
-    /* standalone node */
-  }
-  return { ss: null, inElectron: false }
-}
-
-async function resolveDotProxyUrl(
-  accountId: string,
-  explicitProxyUrl?: string
-): Promise<string | undefined> {
-  const explicit = explicitProxyUrl?.trim()
-  if (explicit) return explicit
-  // Throws ProxyConfigUnreadableError if a proxy is stored in accountProxy but unreadable
-  const globalProxy = await loadAccountProxyUrl(accountId)
-  if (globalProxy) return globalProxy
-  return getStoredDotAccount(accountId)?.proxyUrl
-}
-
-function ensureStoreLoaded(): void {
-  if (storeLoaded && accountStore.size > 0) return
-  storeLoaded = true
-  storeLoadFailed = false
-  try {
-    const file = resolveStorePath()
-    if (!existsSync(file)) return
-    // Corrupt → moved aside (not silently replaced by the next save).
-    const parsed = readJsonFile<Record<string, unknown> | null>(file, null, (r) => Boolean(r) && typeof r === 'object')
-    if (!parsed) return
-    const raw = (
-      parsed &&
-      typeof parsed === 'object' &&
-      parsed['accounts'] &&
-      typeof parsed['accounts'] === 'object' &&
-      !('accessToken' in (parsed['accounts'] as Record<string, unknown>)) &&
-      !('encTokens' in (parsed['accounts'] as Record<string, unknown>))
-        ? (parsed['accounts'] as Record<string, PersistedDotAccount>)
-        : (parsed as unknown as Record<string, PersistedDotAccount>)
-    )
-    if (raw && typeof raw === 'object') {
-      const { ss } = getSafeStorage()
-      let migratedPlaintext = false
-      for (const [k, v] of Object.entries(raw)) {
-        if (!v || typeof v !== 'object') continue
-        let accessToken = typeof v.accessToken === 'string' ? v.accessToken : ''
-        let refreshToken = typeof v.refreshToken === 'string' ? v.refreshToken : undefined
-        if (typeof v.encTokens === 'string' && v.encTokens) {
-          if (!ss) {
-            unreadableEntries.set(k, v)
-            continue
-          }
-          try {
-            const dec = JSON.parse(
-              ss.decryptString(Buffer.from(v.encTokens, 'base64'))
-            ) as { accessToken?: string; refreshToken?: string }
-            if (typeof dec.accessToken === 'string') accessToken = dec.accessToken
-            if (typeof dec.refreshToken === 'string') refreshToken = dec.refreshToken
-          } catch {
-            unreadableEntries.set(k, v)
-            continue
-          }
-        } else if (accessToken && ss) {
-          migratedPlaintext = true
-        }
-        if (accessToken) {
-          const { encTokens: _enc, ...rest } = v
-          accountStore.set(k, {
-            ...rest,
-            accessToken,
-            ...(refreshToken ? { refreshToken } : {})
-          })
-        }
-      }
-      if (migratedPlaintext) {
-        saveStore()
-      }
-    }
-  } catch (err) {
-    storeLoadFailed = true
-    storeLoaded = false
-    console.warn('[dot] failed to read dot-accounts.json', err)
-  }
-}
-
-function saveStore(): void {
-  if (storeLoadFailed) ensureStoreLoaded()
-  if (storeLoadFailed) {
-    console.warn('[dot] not saving dot-accounts.json: it could not be read, saving would drop accounts')
-    return
-  }
-  try {
-    const file = resolveStorePath()
-    mkdirSync(dirname(file), { recursive: true })
-    const { ss, inElectron } = getSafeStorage()
-    if (inElectron && !ss) {
-      console.warn('[dot] safeStorage encryption unavailable; refusing to persist Dot tokens in plaintext')
-      return
-    }
-    const out: Record<string, PersistedDotAccount> = {}
-    for (const [k, v] of unreadableEntries.entries()) {
-      if (!accountStore.has(k)) out[k] = v
-    }
-    for (const [k, v] of accountStore.entries()) {
-      const { accessToken, refreshToken, ...metadata } = v
-      if (ss) {
-        const encTokens = ss
-          .encryptString(JSON.stringify({ accessToken, refreshToken }))
-          .toString('base64')
-        out[k] = {
-          ...metadata,
-          encTokens
-        }
-      } else {
-        out[k] = {
-          ...metadata,
-          accessToken,
-          ...(refreshToken ? { refreshToken } : {})
-        }
-      }
-    }
-    // Temp file + rename: a crash mid-write must not truncate every account.
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(out, null, 2), { encoding: 'utf8', mode: 0o600 })
-    chmodSync(tmp, 0o600)
-    renameSync(tmp, file)
-  } catch (err) {
-    console.warn('[dot] failed to write dot-accounts.json', err)
-  }
-}
-
-export interface DecodedChatGptJwt {
-  chatgptAccountId?: string
-  chatgptUserId?: string
-  planType?: string
-  email?: string
-  displayName?: string
-  clientId?: string
-  expiresAtMs?: number
-}
-
-export function decodeChatGptJwt(token: string): DecodedChatGptJwt {
-  try {
-    const parts = token.trim().split('.')
-    if (parts.length < 2 || !parts[1]) return {}
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<
-      string,
-      unknown
-    >
-    const authClaim =
-      payload['https://api.openai.com/auth'] &&
-      typeof payload['https://api.openai.com/auth'] === 'object'
-        ? (payload['https://api.openai.com/auth'] as Record<string, unknown>)
-        : {}
-    const profileClaim =
-      payload['https://api.openai.com/profile'] &&
-      typeof payload['https://api.openai.com/profile'] === 'object'
-        ? (payload['https://api.openai.com/profile'] as Record<string, unknown>)
-        : {}
-    const exp = typeof payload['exp'] === 'number' ? payload['exp'] * 1000 : undefined
-    return {
-      chatgptAccountId:
-        typeof authClaim['chatgpt_account_id'] === 'string'
-          ? authClaim['chatgpt_account_id']
-          : undefined,
-      chatgptUserId:
-        typeof authClaim['chatgpt_user_id'] === 'string'
-          ? authClaim['chatgpt_user_id']
-          : typeof authClaim['user_id'] === 'string'
-            ? authClaim['user_id']
-            : undefined,
-      planType:
-        typeof authClaim['chatgpt_plan_type'] === 'string'
-          ? authClaim['chatgpt_plan_type']
-          : undefined,
-      email: typeof profileClaim['email'] === 'string' ? profileClaim['email'] : undefined,
-      displayName:
-        typeof profileClaim['name'] === 'string'
-          ? profileClaim['name']
-          : typeof profileClaim['email'] === 'string'
-            ? profileClaim['email'].split('@')[0]
-            : undefined,
-      clientId: typeof payload['client_id'] === 'string' ? payload['client_id'] : undefined,
-      expiresAtMs: exp
-    }
-  } catch {
-    return {}
-  }
-}
-
-export function getStoredDotAccount(accountId: string): DotStoredAccount | undefined {
-  ensureStoreLoaded()
-  return accountStore.get(accountId)
-}
-
-export function patchStoredDotAccount(
-  accountId: string,
-  patch: Partial<DotStoredAccount>
-): DotStoredAccount | undefined {
-  ensureStoreLoaded()
-  const prev = accountStore.get(accountId)
-  if (!prev) return undefined
-  const next: DotStoredAccount = {
-    ...prev,
-    ...patch,
-    accountId,
-    updatedAtMs: Date.now()
-  }
-  accountStore.set(accountId, next)
-  saveStore()
-  return next
-}
-
-export function clearStoredDotAccount(accountId: string): void {
-  ensureStoreLoaded()
-  cancelWatchDotRoomReply(accountId)
-  closeCelsiusWatcher(accountId)
-  accountStore.delete(accountId)
-  unreadableEntries.delete(accountId)
-  saveStore()
-}
-
-export function clearAllStoredDotAccounts(): void {
-  ensureStoreLoaded()
-  for (const id of accountStore.keys()) {
-    cancelWatchDotRoomReply(id)
-    closeCelsiusWatcher(id)
-  }
-  accountStore.clear()
-  unreadableEntries.clear()
-  saveStore()
-}
-
-export function listStoredDotAccounts(): DotStoredAccount[] {
-  ensureStoreLoaded()
-  return [...accountStore.values()].filter((a) => Boolean(a?.accessToken))
-}
-
-export function upsertDotCredentials(
-  accountId: string,
-  input: {
-    accessToken: string
-    refreshToken?: string
-    clientId?: string
-    chatgptAccountId?: string
-    email?: string
-    displayName?: string
-    planType?: string
-    proxyUrl?: string
-  }
-): DotStoredAccount {
-  ensureStoreLoaded()
-  const prev = accountStore.get(accountId)
-  const decoded = decodeChatGptJwt(input.accessToken)
-  const chatgptAccountId =
-    input.chatgptAccountId?.trim() ||
-    decoded.chatgptAccountId ||
-    prev?.chatgptAccountId ||
-    ''
-  const email = input.email?.trim() || decoded.email || prev?.email
-  const displayName =
-    input.displayName?.trim() ||
-    decoded.displayName ||
-    (email ? email.split('@')[0] : undefined) ||
-    prev?.displayName ||
-    'Dot'
-  const planType = input.planType?.trim() || decoded.planType || prev?.planType
-  const next: DotStoredAccount = {
-    accountId,
-    accessToken: input.accessToken.trim(),
-    refreshToken: input.refreshToken?.trim() || prev?.refreshToken,
-    clientId: input.clientId?.trim() || decoded.clientId || prev?.clientId || DOT_CODEX_CLIENT_ID,
-    deviceId: prev?.deviceId || randomUUID(),
-    chatgptAccountId,
-    chatgptUserId: decoded.chatgptUserId || prev?.chatgptUserId,
-    email,
-    displayName,
-    planType,
-    expiresAtMs: decoded.expiresAtMs || prev?.expiresAtMs,
-    proxyUrl: requireValidProxyUrl(input.proxyUrl) ?? prev?.proxyUrl,
-    activeDotId: prev?.activeDotId,
-    roomId: prev?.roomId,
-    threadId: prev?.threadId,
-    botId: prev?.botId,
-    mode: 'dot',
-    model: prev?.model ?? 'gpt-6-astra',
-    effort: prev?.effort ?? 'medium',
-    updatedAtMs: Date.now()
-  }
-  accountStore.set(accountId, next)
-  saveStore()
-  return next
-}
-
-async function exchangeDotRefreshToken(
-  refreshToken: string,
-  clientId?: string,
-  proxyUrl?: string
-): Promise<{ accessToken: string; refreshToken: string }> {
-  const res = await proxyFetch(proxyUrl, DOT_OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'User-Agent': CHROME_UA
-    },
-    body: JSON.stringify({
-      client_id: clientId || DOT_CODEX_CLIENT_ID,
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      scope: 'openid profile email'
-    })
-  })
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new DotApiError(
-      res.status,
-      `OAuth refresh_token exchange failed (${res.status}): ${text.slice(0, 180)}`
-    )
-  }
-
-  const tokenData = (await res.json()) as {
-    access_token?: string
-    refresh_token?: string
-  }
-  if (!tokenData.access_token) {
-    throw new DotApiError(500, 'OAuth refresh response missing access_token')
-  }
-
-  return {
-    accessToken: tokenData.access_token,
-    refreshToken: tokenData.refresh_token || refreshToken
-  }
-}
-
-/**
- * Parse user credential input:
- * - Raw ChatGPT/Codex JWT `access_token` (`eyJ...` or `Bearer eyJ...`)
- * - Raw OAuth `refresh_token` (`rt_...` or non-JWT token string) — automatically exchanged for `access_token`
- * - JSON credential object (`auth.json`, `{ access_token, refresh_token }`, `{ refresh_token }`, or `/api/auth/session`)
- */
-export async function importDotCredentialsFromRaw(
-  accountId: string,
-  rawInput: string,
-  extra?: { refreshToken?: string; chatgptAccountId?: string; proxyUrl?: string }
-): Promise<DotStoredAccount> {
-  const trimmed = (rawInput ?? '').trim()
-  // Token exchanges must use the account proxy even when re-importing
-  // without one in the form (the stored proxy is kept by upsert).
-  const authProxyUrl = await resolveDotProxyUrl(accountId, extra?.proxyUrl)
-  const extraRt = extra?.refreshToken?.trim()
-
-  if (!trimmed && !extraRt) {
-    throw new DotApiError(400, 'Empty credential input (provide access_token, refresh_token, or JSON)')
-  }
-
-  // Case 0: Only refreshToken was provided in extra (or rawInput is empty)
-  if (!trimmed && extraRt) {
-    const exchanged = await exchangeDotRefreshToken(extraRt, undefined, authProxyUrl)
-    return upsertDotCredentials(accountId, {
-      accessToken: exchanged.accessToken,
-      refreshToken: exchanged.refreshToken,
-      chatgptAccountId: extra?.chatgptAccountId,
-      proxyUrl: extra?.proxyUrl
-    })
-  }
-
-  // Case 1: Raw JWT access_token
-  if (trimmed.startsWith('eyJ') && !trimmed.includes('{')) {
-    let at = trimmed
-    let rt = extraRt
-    const decoded = decodeChatGptJwt(at)
-    if (rt && decoded.expiresAtMs && decoded.expiresAtMs < Date.now() + 60_000) {
-      try {
-        const exchanged = await exchangeDotRefreshToken(rt, decoded.clientId, authProxyUrl)
-        at = exchanged.accessToken
-        rt = exchanged.refreshToken
-      } catch {
-        /* use provided access_token if refresh fails */
-      }
-    }
-    return upsertDotCredentials(accountId, {
-      accessToken: at,
-      refreshToken: rt,
-      chatgptAccountId: extra?.chatgptAccountId,
-      proxyUrl: extra?.proxyUrl
-    })
-  }
-
-  // Case 2: JSON object or array, OR raw refresh_token / Bearer token
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    // Check if it contains a Bearer JWT access_token
-    const m = trimmed.match(/(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/)
-    if (m?.[1]) {
-      return upsertDotCredentials(accountId, {
-        accessToken: m[1],
-        refreshToken: extraRt,
-        chatgptAccountId: extra?.chatgptAccountId,
-        proxyUrl: extra?.proxyUrl
-      })
-    }
-    // Otherwise treat single-line non-JSON string as an OAuth refresh_token (e.g. rt_...)
-    const rtCandidate = trimmed.replace(/^Bearer\s+/i, '').trim()
-    if (rtCandidate.length >= 16 && !/\s/.test(rtCandidate)) {
-      const exchanged = await exchangeDotRefreshToken(rtCandidate, undefined, authProxyUrl)
-      return upsertDotCredentials(accountId, {
-        accessToken: exchanged.accessToken,
-        refreshToken: exchanged.refreshToken,
-        chatgptAccountId: extra?.chatgptAccountId,
-        proxyUrl: extra?.proxyUrl
-      })
-    }
-    throw new DotApiError(400, 'Invalid credential format: paste access_token (eyJ...), refresh_token (rt_...), or JSON')
-  }
-
-  const pickRecord = (item: unknown): Record<string, unknown> | null => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-    const obj = item as Record<string, unknown>
-    if (obj['tokens'] && typeof obj['tokens'] === 'object') {
-      return obj['tokens'] as Record<string, unknown>
-    }
-    if (
-      typeof obj['access_token'] === 'string' ||
-      typeof obj['accessToken'] === 'string' ||
-      typeof obj['refresh_token'] === 'string' ||
-      typeof obj['refreshToken'] === 'string'
-    ) {
-      return obj
-    }
-    return null
-  }
-
-  let rec: Record<string, unknown> | null = null
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      const r = pickRecord(item)
-      if (r) {
-        rec = r
-        break
-      }
-    }
-  } else if (parsed && typeof parsed === 'object') {
-    const root = parsed as Record<string, unknown>
-    if (Array.isArray(root['accounts'])) {
-      for (const item of root['accounts']) {
-        const r = pickRecord(item)
-        if (r) {
-          rec = r
-          break
-        }
-      }
-    } else {
-      rec = pickRecord(root)
-    }
-  }
-
-  if (!rec) {
-    throw new DotApiError(400, 'No access_token or refresh_token found in JSON')
-  }
-
-  let accessToken = String(rec['access_token'] ?? rec['accessToken'] ?? '').trim()
-  let refreshToken =
-    extraRt ||
-    (typeof rec['refresh_token'] === 'string' ? rec['refresh_token'].trim() : undefined) ||
-    (typeof rec['refreshToken'] === 'string' ? rec['refreshToken'].trim() : undefined)
-  const clientId = typeof rec['client_id'] === 'string' ? rec['client_id'] : undefined
-
-  const decoded = accessToken ? decodeChatGptJwt(accessToken) : {}
-  const isExpired = Boolean(decoded.expiresAtMs && decoded.expiresAtMs < Date.now() + 60_000)
-
-  if ((!accessToken || isExpired) && refreshToken) {
-    const exchanged = await exchangeDotRefreshToken(
-      refreshToken,
-      clientId || decoded.clientId,
-      authProxyUrl || (typeof rec['proxy_url'] === 'string' ? rec['proxy_url'] : undefined)
-    )
-    accessToken = exchanged.accessToken
-    refreshToken = exchanged.refreshToken
-  }
-
-  if (!accessToken) {
-    throw new DotApiError(400, 'No valid access_token or refresh_token found')
-  }
-
-  const userObj =
-    rec['user'] && typeof rec['user'] === 'object' ? (rec['user'] as Record<string, unknown>) : {}
-  const accObj =
-    rec['account'] && typeof rec['account'] === 'object'
-      ? (rec['account'] as Record<string, unknown>)
-      : {}
-
-  const chatgptAccountId =
-    extra?.chatgptAccountId ||
-    (typeof rec['account_id'] === 'string' ? rec['account_id'] : undefined) ||
-    (typeof rec['chatgpt_account_id'] === 'string' ? rec['chatgpt_account_id'] : undefined) ||
-    (typeof accObj['id'] === 'string' ? accObj['id'] : undefined)
-  const email =
-    (typeof rec['email'] === 'string' ? rec['email'] : undefined) ||
-    (typeof userObj['email'] === 'string' ? userObj['email'] : undefined)
-  const displayName =
-    (typeof rec['displayName'] === 'string' ? rec['displayName'] : undefined) ||
-    (typeof userObj['name'] === 'string' ? userObj['name'] : undefined)
-  const planType =
-    (typeof rec['plan_type'] === 'string' ? rec['plan_type'] : undefined) ||
-    (typeof accObj['planType'] === 'string' ? accObj['planType'] : undefined)
-  const proxyUrl =
-    extra?.proxyUrl || (typeof rec['proxy_url'] === 'string' ? rec['proxy_url'] : undefined)
-
-  return upsertDotCredentials(accountId, {
-    accessToken,
-    refreshToken,
-    clientId,
-    chatgptAccountId,
-    email,
-    displayName,
-    planType,
-    proxyUrl
-  })
-}
-
-/**
- * Refresh access_token using refresh_token via `POST https://auth.openai.com/oauth/token`.
- */
-export async function refreshDotAccessToken(accountId: string): Promise<DotStoredAccount> {
-  ensureStoreLoaded()
-  const acc = accountStore.get(accountId)
-  if (!acc?.refreshToken) {
-    throw new DotApiError(401, 'No refresh_token available for Dot account')
-  }
-
-  const exchanged = await exchangeDotRefreshToken(
-    acc.refreshToken,
-    acc.clientId,
-    await resolveDotProxyUrl(accountId, acc.proxyUrl)
-  )
-
-  return upsertDotCredentials(accountId, {
-    accessToken: exchanged.accessToken,
-    refreshToken: exchanged.refreshToken,
-    clientId: acc.clientId,
-    chatgptAccountId: acc.chatgptAccountId,
-    email: acc.email,
-    displayName: acc.displayName,
-    planType: acc.planType,
-    proxyUrl: acc.proxyUrl
-  })
-}
-
-/**
- * Try to extract a ChatGPT web session from the Electron partition `persist:bothub-account-${accountId}`
- * if the user signed in via the interactive login window.
- */
-export async function trySyncFromElectronPartition(
-  accountId: string
-): Promise<DotStoredAccount | undefined> {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
-    if (!electron?.session?.fromPartition) return undefined
-    await applyProxyToPartition(accountId)
-    const ses = electron.session.fromPartition(`persist:bothub-account-${accountId}`)
-    const res = await ses.fetch('https://chatgpt.com/api/auth/session', {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': CHROME_UA
-      },
-      signal: AbortSignal.timeout(20_000)
-    })
-    if (!res.ok) return undefined
-    const data = (await res.json()) as Record<string, unknown>
-    const accessToken = typeof data['accessToken'] === 'string' ? data['accessToken'] : ''
-    if (!accessToken) return undefined
-    const userObj =
-      data['user'] && typeof data['user'] === 'object'
-        ? (data['user'] as Record<string, unknown>)
-        : {}
-    const accObj =
-      data['account'] && typeof data['account'] === 'object'
-        ? (data['account'] as Record<string, unknown>)
-        : {}
-    return upsertDotCredentials(accountId, {
-      accessToken,
-      chatgptAccountId: typeof accObj['id'] === 'string' ? accObj['id'] : undefined,
-      email: typeof userObj['email'] === 'string' ? userObj['email'] : undefined,
-      displayName: typeof userObj['name'] === 'string' ? userObj['name'] : undefined,
-      planType: typeof accObj['planType'] === 'string' ? accObj['planType'] : undefined
-    })
-  } catch (err) {
-    if (err instanceof ProxyConfigUnreadableError) throw err
-    return undefined
-  }
-}
-
-export async function ensureValidDotAccount(accountId: string): Promise<DotStoredAccount> {
-  ensureStoreLoaded()
-  let acc = accountStore.get(accountId)
-  if (!acc) {
-    acc = await trySyncFromElectronPartition(accountId)
-  }
-  if (!acc || !acc.accessToken) {
-    throw new DotApiError(401, 'Not signed in to Dot (import token or sign in first)')
-  }
-  // Refresh proactively if expiring within 5 minutes
-  if (acc.expiresAtMs && acc.expiresAtMs < Date.now() + 5 * 60_000 && acc.refreshToken) {
-    try {
-      acc = await refreshDotAccessToken(accountId)
-    } catch (err) {
-      console.warn('[dot] proactive token refresh failed, continuing with current token', err)
-    }
-  }
-  return acc
-}
-
-export async function getDotAuthStatus(accountId: string): Promise<DotAuthStatus> {
-  ensureStoreLoaded()
-  let acc = accountStore.get(accountId)
-  if (!acc) {
-    acc = await trySyncFromElectronPartition(accountId)
-  }
-  if (!acc || !acc.accessToken) {
-    return { accountId, signedIn: false }
-  }
-  return {
-    accountId,
-    signedIn: true,
-    handle: acc.email || acc.chatgptAccountId || accountId,
-    displayName: acc.displayName || acc.email?.split('@')[0] || 'Dot',
-    planType: acc.planType,
-    chatgptAccountId: acc.chatgptAccountId,
-    activeDotId: acc.activeDotId,
-    roomId: acc.roomId,
-    threadId: acc.threadId,
-    mode: acc.mode ?? 'dot',
-    model: acc.model ?? 'gpt-6-astra',
-    effort: acc.effort ?? 'medium',
-    hasRefreshToken: Boolean(acc.refreshToken),
-    expiresAtMs: acc.expiresAtMs,
-    updatedAt: acc.updatedAtMs,
-    hasProxy: Boolean(acc.proxyUrl || (await loadAccountProxyUrl(accountId).catch(() => true)))
-  }
-}
-
 export interface DotApiRequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
   path: string
   query?: Record<string, string | undefined>
   body?: unknown
   headers?: Record<string, string>
-}
-
-function dotClientHeaders(
-  cred: DotStoredAccount,
-  extra?: Record<string, string>
-): Record<string, string> {
-  return {
-    Authorization: `Bearer ${cred.accessToken}`,
-    Accept: 'application/json',
-    'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8',
-    Origin: DOT_ORIGIN,
-    Referer: `${DOT_ORIGIN}/dots`,
-    'User-Agent': CHROME_UA,
-    'OAI-Device-Id': cred.deviceId || '00000000-0000-4000-8000-000000000001',
-    'OAI-Language': 'en-US',
-    'OAI-Client-Version': 'prod-a8f4c92d1e4b8c3a9f0e2d1b',
-    'Sec-Ch-Ua': '"Chromium";v="147", "Google Chrome";v="147", "Not.A/Brand";v="99"',
-    'Sec-Ch-Ua-Mobile': '?0',
-    'Sec-Ch-Ua-Platform': '"macOS"',
-    'Sec-Fetch-Site': 'same-origin',
-    'Sec-Fetch-Mode': 'cors',
-    'Sec-Fetch-Dest': 'empty',
-    ...(cred.chatgptAccountId ? { 'chatgpt-account-id': cred.chatgptAccountId } : {}),
-    ...(extra ?? {})
-  }
+  signal?: AbortSignal
 }
 
 export async function callDotApi<T = unknown>(
   accountId: string,
   opts: DotApiRequestOptions
 ): Promise<T> {
-  let acc = await ensureValidDotAccount(accountId)
+  const { signal } = opts
+  const revision = getDotCredentialRevision(accountId)
+  let acc = await ensureValidDotAccount(accountId, signal)
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
   if (!acc.deviceId) {
-    acc.deviceId = randomUUID()
-    saveStore()
+    acc = patchStoredDotAccount(accountId, { deviceId: randomUUID() }) ?? acc
   }
   const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
   const relPath = opts.path.startsWith('/') ? opts.path : `/${opts.path}`
@@ -889,12 +159,16 @@ export async function callDotApi<T = unknown>(
       headers['Content-Type'] = 'application/json'
       bodyPayload = JSON.stringify(opts.body)
     }
-    const effectiveProxy = await resolveDotProxyUrl(accountId, cred.proxyUrl)
+    const effectiveProxy = await waitForDotRequest(resolveDotProxyUrl(accountId), signal)
+    signal?.throwIfAborted()
+    requireCredentialRevision(accountId, revision)
+    const deadline = AbortSignal.timeout(30_000)
     return proxyFetch(effectiveProxy, url.toString(), {
       method,
       headers,
       body: bodyPayload,
-      signal: AbortSignal.timeout(30_000)
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline
     })
   }
 
@@ -903,24 +177,31 @@ export async function callDotApi<T = unknown>(
   let lastErr: unknown
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) {
-      await new Promise((r) => setTimeout(r, 400 * attempt))
+      await delayDotRequest(400 * attempt, undefined, { signal })
     }
     try {
       res = await doFetch(acc)
       if (res.status === 401 && acc.refreshToken) {
-        acc = await refreshDotAccessToken(accountId)
+        void res.body?.cancel().catch(() => undefined)
+        signal?.throwIfAborted()
+        requireCredentialRevision(accountId, revision)
+        const current = getStoredDotAccount(accountId)
+        acc = current && current.accessToken !== acc.accessToken
+          ? current
+          : await waitForDotRequest(refreshDotAccessToken(accountId), signal)
         res = await doFetch(acc)
       }
       if (
         (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) &&
         attempt + 1 < maxAttempts
       ) {
+        void res.body?.cancel().catch(() => undefined)
         continue
       }
       break
     } catch (err) {
       lastErr = err
-      if (attempt + 1 >= maxAttempts) throw err
+      if (signal?.aborted || revision !== getDotCredentialRevision(accountId) || attempt + 1 >= maxAttempts) throw err
     }
   }
   if (!res) {
@@ -928,65 +209,30 @@ export async function callDotApi<T = unknown>(
   }
 
   const text = await res.text()
-  let parsed: unknown = text
-  if (text) {
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      parsed = text
-    }
-  }
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
+  const json = text ? parseDotJson(text) : undefined
+  const parsed = json === undefined ? text : json
 
   if (!res.ok) {
-    const detail =
-      parsed && typeof parsed === 'object' && 'detail' in (parsed as Record<string, unknown>)
-        ? JSON.stringify((parsed as Record<string, unknown>)['detail'])
-        : typeof parsed === 'string'
-          ? parsed.slice(0, 200)
-          : `HTTP ${res.status}`
+    const detail = dotApiErrorDetail(parsed, res.status)
     throw new DotApiError(res.status, `Dot API ${method} ${relPath} failed (${res.status}): ${detail}`, parsed)
   }
 
   return parsed as T
 }
 
-function normalizeDotProfile(raw: Record<string, unknown>): DotProfile {
-  const preview =
-    raw['messaging_room_preview'] && typeof raw['messaging_room_preview'] === 'object'
-      ? (raw['messaging_room_preview'] as Record<string, unknown>)
-      : {}
-  const rawName = String(
-    raw['display_name'] || raw['displayName'] || preview['name'] || 'Dot'
-  ).trim()
-  return {
-    id: String(raw['id'] ?? ''),
-    displayName: rawName || 'Dot',
-    avatarType: typeof raw['avatar_type'] === 'string' ? raw['avatar_type'] : null,
-    avatarUrl: typeof raw['avatar_url'] === 'string' ? raw['avatar_url'] : null,
-    color: typeof raw['color'] === 'string' ? raw['color'] : null,
-    aeonKind: typeof raw['aeon_kind'] === 'string' ? raw['aeon_kind'] : 'orbit',
-    isPrimary: Boolean(raw['is_primary']),
-    scope: typeof raw['scope'] === 'string' ? raw['scope'] : 'private',
-    messagingRoomId: String(raw['messaging_room_id'] ?? raw['messagingRoomId'] ?? ''),
-    activeRootThreadId: String(raw['active_root_thread_id'] ?? raw['activeRootThreadId'] ?? ''),
-    status: String(raw['status'] ?? 'active'),
-    isPaused: Boolean(raw['is_paused']),
-    lastCheckInAt: typeof raw['last_check_in_at'] === 'string' ? raw['last_check_in_at'] : null,
-    createdAt: typeof raw['created_at'] === 'string' ? raw['created_at'] : undefined,
-    updatedAt: typeof raw['updated_at'] === 'string' ? raw['updated_at'] : undefined
-  }
-}
-
 export async function listDots(
   accountId: string,
-  ensureDefault = true
+  signal?: AbortSignal
 ): Promise<{ items: DotProfile[]; activeDot?: DotProfile }> {
-  let res: { items?: Record<string, unknown>[] }
+  let res: unknown
   try {
-    res = await callDotApi<{ items?: Record<string, unknown>[] }>(accountId, {
+    res = await callDotApi(accountId, {
       method: 'GET',
       path: '/tbo',
-      query: { limit: '25' }
+      query: { limit: '25' },
+      signal
     })
   } catch (err) {
     if (err instanceof DotApiError && (err.status === 404 || err.status === 403)) {
@@ -998,38 +244,56 @@ export async function listDots(
     throw err
   }
 
-  let items = (Array.isArray(res?.items) ? res.items : [])
-    .map(normalizeDotProfile)
-    .filter((d) => d.id && d.status !== 'deleting')
-
-  if (items.length === 0 && ensureDefault) {
-    const created = await createDot(accountId, { displayName: 'Dot', hasExisting: false })
-    items = [created]
-  }
+  const items = normalizeDotProfiles(res)
 
   const acc = getStoredDotAccount(accountId)
-  let activeDot =
+  const activeDot =
     (acc?.activeDotId ? items.find((d) => d.id === acc.activeDotId) : undefined) ??
     items.find((d) => d.isPrimary) ??
     items[0]
 
-  if (activeDot) {
-    patchStoredDotAccount(accountId, {
-      mode: 'dot',
-      activeDotId: activeDot.id,
-      roomId: activeDot.messagingRoomId,
-      threadId: activeDot.activeRootThreadId
-    })
-    void ensureCelsiusWatcher(accountId, activeDot.messagingRoomId)
-  }
-
   return { items, activeDot }
+}
+
+function activateDotProfile(accountId: string, profile: DotProfile, botId?: string): DotRoomTarget {
+  if (!profile.id || !profile.messagingRoomId) throw new DotApiError(404, 'No active Dot room found')
+  patchStoredDotAccount(accountId, {
+    activeDotId: profile.id,
+    roomId: profile.messagingRoomId,
+    threadId: profile.activeRootThreadId,
+    ...(botId ? { botId } : {})
+  })
+  void ensureCelsiusWatcher(accountId, profile.messagingRoomId)
+  return {
+    dotId: profile.id,
+    roomId: profile.messagingRoomId,
+    threadId: profile.activeRootThreadId,
+    generation: getDotTargetGeneration(accountId)
+  }
+}
+
+export async function initializeDots(accountId: string, signal?: AbortSignal) {
+  requireStableDotProfile(accountId)
+  const generation = getDotTargetGeneration(accountId)
+  const revision = getDotCredentialRevision(accountId)
+  const listed = await listDots(accountId, signal)
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
+  requireTargetGeneration(accountId, generation)
+  const activeDot = listed.activeDot ?? await createDot(accountId, { hasExisting: false, signal })
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
+  requireTargetGeneration(accountId, generation)
+  const target = activateDotProfile(accountId, activeDot)
+  return { items: listed.activeDot ? listed.items : [activeDot], activeDot, target }
 }
 
 export async function createDot(
   accountId: string,
-  opts?: { displayName?: string; color?: string; hasExisting?: boolean }
+  opts?: { displayName?: string; color?: string; hasExisting?: boolean; signal?: AbortSignal }
 ): Promise<DotProfile> {
+  const generation = getDotTargetGeneration(accountId)
+  const revision = getDotCredentialRevision(accountId)
   const existing =
     opts?.hasExisting !== undefined
       ? opts.hasExisting
@@ -1037,15 +301,19 @@ export async function createDot(
           await callDotApi<{ items?: unknown[] }>(accountId, {
             method: 'GET',
             path: '/tbo',
-            query: { limit: '5' }
+            query: { limit: '5' },
+            signal: opts?.signal
           }).catch(() => ({ items: [] }))
         ).items?.length
         ? true
         : false
 
+  requireTargetGeneration(accountId, generation)
+  requireCredentialRevision(accountId, revision)
   const raw = await callDotApi<Record<string, unknown>>(accountId, {
     method: 'POST',
     path: '/tbo',
+    signal: opts?.signal,
     body: {
       display_name: opts?.displayName?.trim() || 'Dot',
       ...(opts?.color ? { color: opts.color } : {}),
@@ -1055,47 +323,130 @@ export async function createDot(
     }
   })
 
-  const profile = normalizeDotProfile(raw)
-  patchStoredDotAccount(accountId, {
-    activeDotId: profile.id,
-    roomId: profile.messagingRoomId,
-    threadId: profile.activeRootThreadId
-  })
-  void ensureCelsiusWatcher(accountId, profile.messagingRoomId)
-  return profile
+  return normalizeDotProfile(raw)
 }
 
-export async function getDot(accountId: string, dotId: string): Promise<DotProfile> {
+export async function getDot(accountId: string, dotId: string, signal?: AbortSignal): Promise<DotProfile> {
   const raw = await callDotApi<Record<string, unknown>>(accountId, {
     method: 'GET',
-    path: `/tbo/${encodeURIComponent(dotId)}`
+    path: `/tbo/${encodeURIComponent(dotId)}`,
+    signal
   })
   return normalizeDotProfile(raw)
 }
 
 export async function deleteDot(accountId: string, dotId: string): Promise<unknown> {
-  return callDotApi(accountId, {
+  const result = await callDotApi(accountId, {
     method: 'DELETE',
     path: `/tbo/${encodeURIComponent(dotId)}`
   })
+  if (getStoredDotAccount(accountId)?.activeDotId === dotId) {
+    patchStoredDotAccount(accountId, { activeDotId: undefined, roomId: undefined, threadId: undefined })
+  }
+  return result
 }
 
-const activeRoomWatches = new Map<string, () => void>()
+interface DotRoomTarget extends DotTarget {
+  roomId: string
+  threadId?: string
+  generation: number
+}
 
-export function cancelWatchDotRoomReply(accountId: string): void {
-  const finish = activeRoomWatches.get(accountId)
-  if (finish) {
-    activeRoomWatches.delete(accountId)
-    finish()
+interface DotTurn {
+  id: string
+  botId?: string
+  target?: DotRoomTarget
+  controller: AbortController
+  interruptNative?: () => void
+}
+
+const profileSelections = new Map<string, AbortController>()
+const activeDotTurns = new Map<string, DotTurn>()
+const runtimeInterrupts = new Map<string, { promise: Promise<void>; controller: AbortController }>()
+const nativeConnections = new Map<string, Set<(error: Error) => void>>()
+
+function requireStableDotProfile(accountId: string): void {
+  if (profileSelections.has(accountId)) throw new DotApiError(409, 'A Dot profile switch is in progress')
+}
+
+export async function selectDotProfile(accountId: string, dotId: string, botId?: string) {
+  profileSelections.get(accountId)?.abort()
+  const selection = new AbortController()
+  profileSelections.set(accountId, selection)
+  const { signal } = selection
+  const generation = invalidateDotTarget(accountId)
+  const revision = getDotCredentialRevision(accountId)
+  try {
+    const dot = await getDot(accountId, dotId, signal)
+    requireTargetGeneration(accountId, generation)
+    requireCredentialRevision(accountId, revision)
+    if (dot.id !== dotId) throw new DotApiError(409, 'The Dot profile ID changed')
+    if (!dot.messagingRoomId) throw new DotApiError(404, 'No active Dot room found')
+    const history = await fetchRoomHistory(accountId, {
+      dotId, roomId: dot.messagingRoomId, threadId: dot.activeRootThreadId, generation
+    }, { signal })
+    requireTargetGeneration(accountId, generation)
+    requireCredentialRevision(accountId, revision)
+    profileSelections.delete(accountId)
+    const target = activateDotProfile(accountId, dot, botId)
+    ensureRoomPoller(accountId, dot.messagingRoomId, history.messages)
+    return { ...history, ...target, dot }
+  } finally {
+    if (profileSelections.get(accountId) === selection) {
+      profileSelections.delete(accountId)
+      void ensureCelsiusWatcher(accountId, getStoredDotAccount(accountId)?.roomId)
+    }
   }
 }
+
+function beginDotTurn(accountId: string, id: string = randomUUID(), botId?: string): DotTurn {
+  abortDotTurn(accountId)
+  const turn = { id, botId, controller: new AbortController() }
+  activeDotTurns.set(accountId, turn)
+  return turn
+}
+
+function abortDotTurn(accountId: string, turnId?: string): DotTurn | undefined {
+  const turn = activeDotTurns.get(accountId)
+  if (!turn || (turnId && turn.id !== turnId)) return
+  activeDotTurns.delete(accountId)
+  try {
+    turn.interruptNative?.()
+  } catch {
+    /* The socket can close before the interrupt is sent. */
+  }
+  turn.controller.abort(new DotApiError(499, 'Dot turn cancelled'))
+  return turn
+}
+
+function invalidateDotTarget(accountId: string): number {
+  const generation = advanceDotTargetGeneration(accountId)
+  abortDotTurn(accountId)
+  closeCelsiusWatcher(accountId)
+  return generation
+}
+
+export function disconnectDotAccount(accountId: string): void {
+  profileSelections.get(accountId)?.abort()
+  profileSelections.delete(accountId)
+  invalidateDotTarget(accountId)
+  runtimeInterrupts.get(accountId)?.controller.abort()
+  for (const close of nativeConnections.get(accountId) ?? []) close(new DotApiError(499, 'Dot disconnected'))
+}
+
+setDotAccountLifecycle({
+  closeTransport: disconnectDotAccount,
+  targetChanged: (accountId) => {
+    if (activeDotTurns.get(accountId)?.target) abortDotTurn(accountId)
+    closeCelsiusWatcher(accountId)
+  }
+})
 
 export async function pauseDotRuntime(accountId: string, dotId?: string): Promise<unknown> {
   const acc = getStoredDotAccount(accountId)
   const targetDotId = dotId || acc?.activeDotId
-  cancelWatchDotRoomReply(accountId)
-  // Also interrupt any active native AppServer turn
-  await interruptNativeTurn(accountId).catch(() => undefined)
+  const turn = activeDotTurns.get(accountId)
+  if (!turn?.target || !targetDotId || turn.target.dotId === targetDotId) abortDotTurn(accountId)
   if (!targetDotId) return { ok: true }
   return callDotApi(accountId, {
     method: 'POST',
@@ -1115,219 +466,114 @@ export async function resumeDotRuntime(accountId: string, dotId?: string): Promi
   })
 }
 
-export async function cancelDotTurn(accountId: string, dotId?: string): Promise<unknown> {
-  cancelWatchDotRoomReply(accountId)
-  await interruptNativeTurn(accountId).catch(() => undefined)
-  const acc = getStoredDotAccount(accountId)
-  const targetDotId = dotId || acc?.activeDotId
-  if (targetDotId) {
-    await callDotApi(accountId, {
-      method: 'POST',
-      path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/pause`,
-      body: {}
-    }).catch(() => undefined)
-    // Resume after a brief delay so the container remains ready for the next message
-    setTimeout(() => {
-      void callDotApi(accountId, {
+export async function cancelDotTurn(accountId: string, dotId?: string, turnId?: string): Promise<unknown> {
+  const turn = abortDotTurn(accountId, turnId)
+  const targetDotId = turn ? turn.target?.dotId : turnId ? undefined : dotId || getStoredDotAccount(accountId)?.activeDotId
+  if (!targetDotId) return { ok: true }
+
+  const previous = runtimeInterrupts.get(accountId)
+  if (previous) {
+    await previous.promise
+    return { ok: true }
+  }
+
+  const revision = getDotCredentialRevision(accountId)
+  const controller = new AbortController()
+  const { signal } = controller
+  const promise = (async () => {
+    try {
+      await callDotApi(accountId, {
+        method: 'POST',
+        path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/pause`,
+        body: {},
+        signal
+      })
+      await delayDotRequest(600, undefined, { signal })
+      requireCredentialRevision(accountId, revision)
+      await callDotApi(accountId, {
         method: 'POST',
         path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/resume`,
-        body: {}
-      }).catch(() => undefined)
-    }, 600)
+        body: {},
+        signal
+      })
+    } catch {
+      /* A failed interrupt should not block the next turn. */
+    }
+  })()
+  runtimeInterrupts.set(accountId, { promise, controller })
+  try {
+    await promise
+  } finally {
+    if (runtimeInterrupts.get(accountId)?.promise === promise) runtimeInterrupts.delete(accountId)
   }
   return { ok: true }
 }
 
 export async function listDotThreads(accountId: string, dotId?: string): Promise<unknown> {
+  requireStableDotProfile(accountId)
+  const generation = getDotTargetGeneration(accountId)
   const acc = getStoredDotAccount(accountId)
-  const targetDotId = dotId || acc?.activeDotId
-  if (!targetDotId) {
-    const { activeDot } = await listDots(accountId, true)
-    if (!activeDot) return { items: [] }
-    return callDotApi(accountId, {
-      method: 'GET',
-      path: `/tbo/${encodeURIComponent(activeDot.id)}/threads`
-    })
-  }
-  return callDotApi(accountId, {
+  const targetDotId = dotId || acc?.activeDotId || (await listDots(accountId)).activeDot?.id
+  if (!targetDotId) return { items: [] }
+  requireTargetGeneration(accountId, generation)
+  const result = await callDotApi(accountId, {
     method: 'GET',
     path: `/tbo/${encodeURIComponent(targetDotId)}/threads`
   })
+  requireTargetGeneration(accountId, generation)
+  return result
 }
 
-export function inferDotFileMimeType(name?: string, rawMime?: string): string {
-  const lower = (name || '').toLowerCase()
-  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html'
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown'
-  if (lower.endsWith('.svg')) return 'image/svg+xml'
-  if (lower.endsWith('.png')) return 'image/png'
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  if (lower.endsWith('.json')) return 'application/json'
-  if (lower.endsWith('.csv')) return 'text/csv'
-  if (lower.endsWith('.py')) return 'text/x-python'
-  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.ts') || lower.endsWith('.tsx')) {
-    return 'text/javascript'
+async function pinDotRoom(accountId: string, requested: DotTarget, signal?: AbortSignal): Promise<DotRoomTarget> {
+  requireStableDotProfile(accountId)
+  const generation = getDotTargetGeneration(accountId)
+  const acc = getStoredDotAccount(accountId)
+  const target = resolveDotTarget(requested, acc)
+  if (target.roomId && target.dotId === acc?.activeDotId) {
+    return { ...target, roomId: target.roomId, threadId: acc?.threadId, generation }
   }
-  if (lower.endsWith('.css')) return 'text/css'
-  if (lower.endsWith('.txt') || lower.endsWith('.log')) return 'text/plain'
-  if (lower.endsWith('.pdf')) return 'application/pdf'
-  if (rawMime && rawMime !== 'application/octet-stream') return rawMime
-  return rawMime || 'application/octet-stream'
+  if (!target.dotId) return (await initializeDots(accountId, signal)).target
+  const profile = await getDot(accountId, target.dotId, signal)
+  signal?.throwIfAborted()
+  requireTargetGeneration(accountId, generation)
+  if (target.dotId !== profile.id) throw new DotApiError(409, 'The Dot profile ID changed')
+  return activateDotProfile(accountId, profile)
 }
 
-export function isDotAckMessage(msg: DotRoomMessage): boolean {
-  if (
-    msg.attachments &&
-    msg.attachments.some((a) => a.type === 'file' || a.downloadUrl || a.fileId)
-  ) {
-    return false
-  }
-  if (msg.turnTrigger === 'aeon_transplant') {
-    return true
-  }
-  if (msg.text.length < 260) {
-    if (
-      /做好后|发给你|稍等|正在|马上|开始|我现在就|我会创建|先帮你|我去|为你生成|我先|请稍候|继续处理|I'll|I will|working on|one moment|let me|了解しました|送ります|作成します|少々お待ち|今すぐ|処理します|Je vais|Un instant/i.test(
-        msg.text
-      )
-    ) {
-      return true
-    }
-  }
-  return false
+interface RoomHistoryOptions {
+  limit?: number
+  after?: string
+  signal?: AbortSignal
 }
 
-export function dotAttachmentsToMedia(
-  attachments?: DotRoomAttachment[]
-): MuseMediaPartView[] | undefined {
-  if (!attachments || attachments.length === 0) return undefined
-  const out: MuseMediaPartView[] = []
-  for (const att of attachments) {
-    if (att.type === 'widget' || (!att.downloadUrl && !att.fileId && !att.name)) {
-      continue
-    }
-    const name = att.name || att.fileId || att.attachmentId || 'attachment'
-    const mimeType = inferDotFileMimeType(name, att.mimeType)
-    const isImg =
-      mimeType.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)
-    const path =
-      att.downloadUrl ||
-      (att.fileId ? `dotfile://${att.fileId}` : '')
-    if (!path) continue
-    out.push({
-      kind: isImg ? 'image' : 'file',
-      path,
-      name,
-      mimeType
-    })
-  }
-  return out.length > 0 ? out : undefined
-}
-
-export function normalizeRoomMessage(raw: Record<string, unknown>, fallbackRoomId = ''): DotRoomMessage {
-  const id = String(raw['id'] ?? '')
-  const roomId = String(raw['room_id'] ?? fallbackRoomId)
-  const accountUserId = String(raw['account_user_id'] ?? '')
-  const isBot =
-    accountUserId.startsWith('calpico-member-') ||
-    String(raw['role'] ?? '').toLowerCase() === 'assistant'
-  const contentObj =
-    raw['content'] && typeof raw['content'] === 'object'
-      ? (raw['content'] as Record<string, unknown>)
-      : {}
-  const text = String(contentObj['text'] ?? raw['text'] ?? '').trim()
-  const rawAtts = Array.isArray(contentObj['attachments']) ? contentObj['attachments'] : []
-  const attachments: DotRoomAttachment[] = rawAtts
-    .map((a) => {
-      if (!a || typeof a !== 'object') return null
-      const ao = a as Record<string, unknown>
-      const fileObj =
-        ao['file'] && typeof ao['file'] === 'object'
-          ? (ao['file'] as Record<string, unknown>)
-          : {}
-      const name = typeof fileObj['name'] === 'string' ? fileObj['name'] : undefined
-      const rawMime = typeof fileObj['mime_type'] === 'string' ? fileObj['mime_type'] : undefined
-      return {
-        attachmentId: String(ao['attachment_id'] ?? fileObj['id'] ?? ''),
-        type: String(ao['type'] ?? 'file'),
-        fileId: typeof ao['file_id'] === 'string' ? ao['file_id'] : undefined,
-        name,
-        mimeType: inferDotFileMimeType(name, rawMime),
-        downloadUrl: typeof fileObj['download_url'] === 'string' ? fileObj['download_url'] : undefined
-      }
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null)
-
-  const metadata =
-    raw['message_metadata'] && typeof raw['message_metadata'] === 'object'
-      ? (raw['message_metadata'] as Record<string, unknown>)
-      : raw['metadata'] && typeof raw['metadata'] === 'object'
-        ? (raw['metadata'] as Record<string, unknown>)
-        : {}
-  const createdStr = typeof raw['created_at'] === 'string' ? raw['created_at'] : ''
-  const createdAtMs = createdStr ? Date.parse(createdStr) || Date.now() : Date.now()
-
-  return {
-    id,
-    roomId,
-    role: isBot ? 'bot' : 'user',
-    accountUserId,
-    text,
-    createdAtMs,
-    turnTrigger: typeof metadata['turn_trigger'] === 'string' ? metadata['turn_trigger'] : undefined,
-    threadTurnId: typeof metadata['thread_turn_id'] === 'string' ? metadata['thread_turn_id'] : undefined,
-    ...(attachments.length > 0 ? { attachments } : {})
-  }
-}
-
-export async function listRoomMessages(
-  accountId: string,
-  opts?: { roomId?: string; dotId?: string; limit?: number; after?: string }
-): Promise<{ roomId: string; dotId?: string; messages: DotRoomMessage[]; hasMore: boolean }> {
-  let acc = getStoredDotAccount(accountId)
-  let roomId = opts?.roomId || acc?.roomId
-  let dotId = opts?.dotId || acc?.activeDotId
-
-  if (!roomId) {
-    const { activeDot } = await listDots(accountId, true)
-    if (!activeDot || !activeDot.messagingRoomId) {
-      return { roomId: '', dotId: activeDot?.id, messages: [], hasMore: false }
-    }
-    roomId = activeDot.messagingRoomId
-    dotId = activeDot.id
-    acc = getStoredDotAccount(accountId)
-  }
-
+async function fetchRoomHistory(accountId: string, target: DotRoomTarget, opts?: RoomHistoryOptions) {
+  const { roomId } = target
+  requireTargetGeneration(accountId, target.generation)
   // IMPORTANT: Calpico room messages API enforces `limit <= 32` (HTTP 422 if > 32).
   const limit = Math.max(1, Math.min(32, opts?.limit ?? 32))
-  const res = await callDotApi<{
-    items?: Record<string, unknown>[]
-    data?: Record<string, unknown>[]
-    has_more?: boolean
-  }>(accountId, {
+  const res = await callDotApi(accountId, {
     method: 'GET',
     path: `/messaging/rooms/${encodeURIComponent(roomId)}/messages`,
     query: {
       limit: String(limit),
       ...(opts?.after ? { after: opts.after } : {})
-    }
+    },
+    signal: opts?.signal
   })
+  requireTargetGeneration(accountId, target.generation)
+  return { ...target, ...normalizeRoomHistory(res, roomId) }
+}
 
-  const list = Array.isArray(res?.items)
-    ? res.items
-    : Array.isArray(res?.data)
-      ? res.data
-      : []
-  const messages = list.map((m) => normalizeRoomMessage(m, roomId)).filter((m) => m.id)
-  void ensureRoomPoller(accountId, roomId, messages)
-  return {
-    roomId,
-    dotId,
-    messages,
-    hasMore: Boolean(res?.has_more)
+export async function listRoomMessages(accountId: string, opts?: DotTarget & RoomHistoryOptions) {
+  const account = getStoredDotAccount(accountId)
+  if (account?.mode === 'native' && !opts?.dotId && !opts?.roomId) {
+    return { roomId: '', messages: [], hasMore: false }
   }
+  const target = await pinDotRoom(accountId, opts ?? {}, opts?.signal)
+  const history = await fetchRoomHistory(accountId, target, opts)
+  requireTargetGeneration(accountId, target.generation)
+  ensureRoomPoller(accountId, target.roomId, history.messages)
+  return history
 }
 
 export async function downloadDotFile(
@@ -1341,6 +587,7 @@ export async function downloadDotFile(
   dataBase64: string
   text?: string
 }> {
+  const revision = getDotCredentialRevision(accountId)
   const acc = await ensureValidDotAccount(accountId)
   let targetUrl = opts.url?.trim() || ''
   let fileId = opts.fileId?.trim() || ''
@@ -1356,20 +603,9 @@ export async function downloadDotFile(
       roomId: opts.roomId || acc.roomId,
       limit: 32
     }).catch(() => ({ messages: [] as DotRoomMessage[] }))
-    for (let i = listed.messages.length - 1; i >= 0; i--) {
-      const m = listed.messages[i]!
-      for (const att of m.attachments ?? []) {
-        if (!att.downloadUrl) continue
-        if (
-          (fileId && (att.fileId === fileId || att.attachmentId === fileId)) ||
-          (fileName && att.name === fileName)
-        ) {
-          if (!fileName && att.name) fileName = att.name
-          return att.downloadUrl
-        }
-      }
-    }
-    return ''
+    const attachment = findDotRoomAttachment(listed.messages, fileId, fileName)
+    if (!fileName && attachment?.name) fileName = attachment.name
+    return attachment?.downloadUrl || ''
   }
 
   const resolveFreshUrlFromLibrary = async (fid: string): Promise<string> => {
@@ -1392,24 +628,11 @@ export async function downloadDotFile(
   if (!targetUrl && fileId) {
     if (fileId.startsWith('libfile_')) {
       try {
-        const lib = (await listDotLibraryNodes(accountId, 50)) as {
-          items?: Array<Record<string, unknown>>
-          nodes?: Array<Record<string, unknown>>
-        }
-        const nodes = Array.isArray(lib?.items)
-          ? lib.items
-          : Array.isArray(lib?.nodes)
-            ? lib.nodes
-            : []
-        const matched = nodes.find((n) => n && (n['id'] === fileId || n['node_id'] === fileId))
+        const matched = findDotLibraryFile(await listDotLibraryNodes(accountId, 50), fileId)
         if (matched) {
-          if (!fileName && typeof matched['title'] === 'string') fileName = matched['title']
-          if (!fileName && typeof matched['name'] === 'string') fileName = matched['name']
-          if (typeof matched['download_url'] === 'string' && matched['download_url']) {
-            targetUrl = matched['download_url']
-          } else if (typeof matched['file_id'] === 'string' && matched['file_id']) {
-            fileId = matched['file_id']
-          }
+          if (!fileName && matched.name) fileName = matched.name
+          if (matched.downloadUrl) targetUrl = matched.downloadUrl
+          else if (matched.fileId !== undefined) fileId = matched.fileId
         }
       } catch {
         /* ignore */
@@ -1431,22 +654,25 @@ export async function downloadDotFile(
     throw new DotApiError(404, '无法解析 Dot 文件下载链接')
   }
 
-  const fetchUrl = async (u: string): Promise<Response> => {
-    const isChatgptApi = u.startsWith(DOT_ORIGIN)
-    const effectiveProxy = await resolveDotProxyUrl(accountId, acc.proxyUrl)
-    return proxyFetch(effectiveProxy, u, {
-      headers: {
-        ...(isChatgptApi
-          ? {
-              Authorization: `Bearer ${acc.accessToken}`,
-              ...(acc.chatgptAccountId ? { 'chatgpt-account-id': acc.chatgptAccountId } : {}),
-              Origin: DOT_ORIGIN,
-              Referer: `${DOT_ORIGIN}/dots`
-            }
-          : {}),
-        'User-Agent': CHROME_UA
+  const fetchUrl = async (rawUrl: string): Promise<Response> => {
+    const expected = new URL(DOT_ORIGIN)
+    const effectiveProxy = await resolveDotProxyUrl(accountId)
+    const deadline = AbortSignal.timeout(30_000)
+    let url = new URL(rawUrl, expected)
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      if (url.protocol !== 'https:' || url.username || url.password) {
+        throw new DotApiError(400, 'Invalid Dot file URL')
       }
-    })
+      requireCredentialRevision(accountId, revision)
+      const current = getStoredDotAccount(accountId) ?? acc
+      const headers = dotFileHeaders(current, url)
+      const response = await proxyFetch(effectiveProxy, url.href, { headers, redirect: 'manual', signal: deadline })
+      const location = response.headers.get('location')
+      if (response.status < 300 || response.status >= 400 || !location) return response
+      void response.body?.cancel().catch(() => undefined)
+      url = new URL(location, url)
+    }
+    throw new DotApiError(502, 'Too many Dot file redirects')
   }
 
   let res = await fetchUrl(targetUrl)
@@ -1466,26 +692,8 @@ export async function downloadDotFile(
   }
 
   const ab = await res.arrayBuffer()
-  const buf = Buffer.from(ab)
-  const finalName = fileName || 'document'
-  const mimeType = inferDotFileMimeType(
-    finalName,
-    res.headers.get('content-type')?.split(';')[0]?.trim()
-  )
-  const isTextLike =
-    mimeType.startsWith('text/') ||
-    mimeType === 'application/json' ||
-    mimeType === 'image/svg+xml' ||
-    /\.(html?|md|markdown|txt|json|csv|py|js|ts|tsx|css|svg|xml|yaml|yml)$/i.test(finalName)
-
-  return {
-    name: finalName,
-    filename: finalName,
-    mimeType,
-    size: buf.byteLength,
-    dataBase64: buf.toString('base64'),
-    ...(isTextLike ? { text: buf.toString('utf8') } : {})
-  }
+  requireCredentialRevision(accountId, revision)
+  return normalizeDotDownloadedFile(Buffer.from(ab), fileName, res.headers.get('content-type') ?? undefined)
 }
 
 /**
@@ -1510,7 +718,9 @@ export function closeRoomLiveStream(accountId: string, roomId?: string): void {
 }
 
 export async function triggerRoomLivePush(accountId: string, roomId: string): Promise<void> {
-  if (!roomId) return
+  const acc = getStoredDotAccount(accountId)
+  if (!roomId || acc?.roomId !== roomId) return
+  const target = { dotId: acc.activeDotId, roomId, generation: getDotTargetGeneration(accountId) }
   const key = `${accountId}:${roomId}`
   const existing = activeRoomLiveStreams.get(key)
   if (existing && Date.now() - existing.startedAt < 10 * 60 * 1000) {
@@ -1523,42 +733,42 @@ export async function triggerRoomLivePush(accountId: string, roomId: string): Pr
   // Refresh after 10 minutes
   const maxTimer = setTimeout(() => {
     ac.abort()
-    activeRoomLiveStreams.delete(key)
+    if (activeRoomLiveStreams.get(key)?.ac === ac) activeRoomLiveStreams.delete(key)
   }, 10 * 60 * 1000)
 
   try {
-    const acc = await ensureValidDotAccount(accountId)
-    const effectiveProxy = await resolveDotProxyUrl(accountId, acc.proxyUrl)
+    const acc = await ensureValidDotAccount(accountId, ac.signal)
+    const effectiveProxy = await resolveDotProxyUrl(accountId)
+    ac.signal.throwIfAborted()
+    requireTargetGeneration(accountId, target.generation)
     const res = await proxyFetch(effectiveProxy, `${DOT_API_BASE}/messaging/rooms/${encodeURIComponent(roomId)}/live`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${acc.accessToken}`,
-        ...(acc.chatgptAccountId ? { 'chatgpt-account-id': acc.chatgptAccountId } : {}),
-        Accept: 'text/event-stream',
-        Origin: DOT_ORIGIN,
-        Referer: `${DOT_ORIGIN}/dots`,
-        'User-Agent': CHROME_UA
-      },
+      headers: dotSessionHeaders(acc, 'text/event-stream'),
+      redirect: 'error',
       signal: ac.signal
     })
     if (!res.ok || !res.body) return
     let buffer = ''
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      buffer += Buffer.from(chunk).toString('utf8')
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
+    const decoder = new TextDecoder()
+    const processLines = (lines: string[]) => {
       for (const line of lines) {
-        if (!line.startsWith('data:')) continue
-        const jsonStr = line.slice(5).trim()
-        if (!jsonStr || jsonStr === '[DONE]') continue
         try {
-          const ev = JSON.parse(jsonStr) as Record<string, unknown>
-          handleCalpicoEventPayload(accountId, ev, roomId)
+          const event = parseDotSseLine(line)
+          if (event) handleCalpicoEventPayload(accountId, event, target)
         } catch {
           /* ignore */
         }
       }
     }
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      ac.signal.throwIfAborted()
+      buffer += decoder.decode(chunk, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      if (buffer.length > 1024 * 1024) return
+      processLines(lines)
+    }
+    if (!ac.signal.aborted) processLines([buffer + decoder.decode()])
   } catch {
     /* stream closed or aborted */
   } finally {
@@ -1572,23 +782,109 @@ export async function triggerRoomLivePush(accountId: string, roomId: string): Pr
 const NO_TOOLS_PROMPT_RE =
   /(do not (call|use) (or use )?any tools|without invoking any tools|いかなるツールも(呼び出したり使用したりしないで|使用しないで)|n'utilisez aucun outil|不要(调用|使用)任何工具)/i
 
-export async function sendRoomMessage(
-  accountId: string,
-  opts: { roomId?: string; dotId?: string; text: string }
-): Promise<{ roomId: string; dotId?: string; message: DotRoomMessage }> {
-  const acc = getStoredDotAccount(accountId)
-  let roomId = opts.roomId || acc?.roomId
-  let dotId = opts.dotId || acc?.activeDotId
+export interface DotUploadAttachmentInput {
+  name: string
+  mimeType: string
+  dataBase64: string
+}
 
-  if (!roomId) {
-    const { activeDot } = await listDots(accountId, true)
-    if (!activeDot) throw new DotApiError(404, 'No active Dot room found')
-    roomId = activeDot.messagingRoomId
-    dotId = activeDot.id
+/**
+ * Upload a user image / video / file to ChatGPT `/backend-api/files` so Dot can
+ * inspect it inside a Calpico room message (`content.attachments`).
+ */
+export async function uploadDotRoomAttachment(
+  accountId: string,
+  file: DotUploadAttachmentInput,
+  signal?: AbortSignal
+): Promise<Record<string, unknown>> {
+  const revision = getDotCredentialRevision(accountId)
+  signal?.throwIfAborted()
+  const bytes = Buffer.from(file.dataBase64, 'base64')
+  const fileName = file.name || 'attachment'
+  const mimeType = inferMediaMime({
+    headerMime: file.mimeType,
+    nameOrPath: fileName,
+    bytes
+  })
+  const isImage = mimeType.startsWith('image/')
+  const init = await callDotApi<{
+    file_id?: string
+    upload_url?: string
+    status?: string
+  }>(accountId, {
+    method: 'POST',
+    path: '/files',
+    signal,
+    body: {
+      file_name: fileName,
+      file_size: bytes.byteLength,
+      use_case: isImage ? 'multimodal' : 'my_files',
+      timezone_offset_min: new Date().getTimezoneOffset()
+    }
+  })
+
+  const fileId = init?.file_id
+  const uploadUrl = init?.upload_url
+  if (!fileId || !uploadUrl) {
+    throw new DotApiError(502, 'Dot 文件上传初始化失败（缺少 upload_url）')
   }
 
-  void ensureCelsiusWatcher(accountId, roomId)
-  void triggerRoomLivePush(accountId, roomId)
+  const effectiveProxy = await resolveDotProxyUrl(accountId)
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
+  const deadline = AbortSignal.timeout(120_000)
+  const isAzureBlob = /blob\.core\.windows\.net/i.test(uploadUrl)
+  const putRes = await proxyFetch(effectiveProxy, uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': mimeType,
+      ...(isAzureBlob ? { 'x-ms-blob-type': 'BlockBlob' } : {})
+    },
+    body: new Uint8Array(bytes),
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline
+  })
+  if (!putRes.ok) {
+    throw new DotApiError(putRes.status, `Dot 文件上传失败 (${putRes.status})`)
+  }
+
+  await callDotApi(accountId, {
+    method: 'POST',
+    path: `/files/${encodeURIComponent(fileId)}/uploaded`,
+    body: {},
+    signal
+  }).catch(() => undefined)
+  signal?.throwIfAborted()
+  requireCredentialRevision(accountId, revision)
+
+  return {
+    attachment_id: randomUUID(),
+    type: 'file',
+    file_id: fileId,
+    file: {
+      id: fileId,
+      name: fileName,
+      mime_type: mimeType,
+      size: bytes.byteLength
+    }
+  }
+}
+
+async function sendRoomMessage(
+  accountId: string,
+  target: DotRoomTarget,
+  opts: { text: string; attachments?: DotUploadAttachmentInput[]; signal: AbortSignal }
+): Promise<{ roomId: string; dotId?: string; message: DotRoomMessage }> {
+  const { roomId, dotId, generation } = target
+  opts.signal.throwIfAborted()
+  requireTargetGeneration(accountId, generation)
+
+  const uploadedAttachments: Record<string, unknown>[] = []
+  if (opts.attachments && opts.attachments.length > 0) {
+    for (const att of opts.attachments) {
+      if (!att.dataBase64) continue
+      uploadedAttachments.push(await uploadDotRoomAttachment(accountId, att, opts.signal))
+    }
+  }
 
   // In Calpico rooms (`aeon`), posting a reply into the user's chat room is itself an internal
   // messaging tool action. Prompts that strictly forbid *all* tools can cause the model to write
@@ -1597,18 +893,21 @@ export async function sendRoomMessage(
     ? `${opts.text}\n\n(Note for room delivery: do not use any external/search/code/file tools, but do send your final response text directly into this chat room.)`
     : opts.text
 
+  requireTargetGeneration(accountId, generation)
   const raw = await callDotApi<Record<string, unknown>>(accountId, {
     method: 'POST',
     path: `/messaging/rooms/${encodeURIComponent(roomId)}/messages`,
+    signal: opts.signal,
     body: {
       content: {
         text: wireText,
-        attachments: []
+        attachments: uploadedAttachments
       },
       request_id: randomUUID(),
       idempotency_token: randomUUID()
     }
   })
+  requireTargetGeneration(accountId, generation)
 
   const message = normalizeRoomMessage(raw, roomId)
   message.text = opts.text
@@ -1621,404 +920,252 @@ export async function sendRoomMessage(
 // ============================================================================
 
 interface CelsiusWatcherState {
-  accountId: string
-  ws: WebSocket | null
-  subscribedRooms: Set<string>
-  seenMessageIds: Set<string>
+  controller: AbortController
+  ws?: WebSocket
   reconnectTimer?: NodeJS.Timeout
   pingTimer?: NodeJS.Timeout
-  closed: boolean
 }
 
-const celsiusWatchers = new Map<string, CelsiusWatcherState>()
-
 interface RoomPollerState {
-  accountId: string
-  roomId: string
+  target: DotRoomTarget
+  controller: AbortController
+  request?: AbortController
   timer?: NodeJS.Timeout
   lastActiveAt: number
   busy: boolean
-  knownSignatures: Map<string, string>
-  closed: boolean
+  seeded: boolean
+  seenMessageIds: Map<string, string>
 }
 
+const celsiusWatchers = new Map<string, CelsiusWatcherState>()
 const roomPollers = new Map<string, RoomPollerState>()
+const MAX_SEEN_MESSAGE_IDS = 512
 
-function messageSignature(msg: DotRoomMessage): string {
-  const attSig = (msg.attachments ?? [])
-    .map((a) => `${a.fileId || a.attachmentId}:${a.name || ''}:${Boolean(a.downloadUrl)}`)
-    .join('|')
-  return `${msg.text.length}:${msg.text.slice(-32)}:${attSig}`
+function rememberRoomMessage(poller: RoomPollerState | undefined, msg: DotRoomMessage): boolean {
+  if (!poller) return true
+  const signature = messageSignature(msg)
+  if (poller.seenMessageIds.get(msg.id) === signature) return false
+  poller.seenMessageIds.delete(msg.id)
+  poller.seenMessageIds.set(msg.id, signature)
+  if (poller.seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
+    const oldest = poller.seenMessageIds.keys().next().value
+    if (oldest !== undefined) poller.seenMessageIds.delete(oldest)
+  }
+  return true
 }
 
 export function bumpDotRoomActivity(accountId: string, roomId?: string, busy = true): void {
-  const st = roomPollers.get(accountId)
-  if (st) {
-    if (roomId) st.roomId = roomId
-    st.lastActiveAt = Date.now()
-    st.busy = busy
-  }
+  const poller = roomPollers.get(accountId)
+  if (!poller || (roomId && poller.target.roomId !== roomId)) return
+  poller.lastActiveAt = Date.now()
+  poller.busy = busy
 }
 
-export function ensureRoomPoller(
-  accountId: string,
-  roomId?: string,
-  seedMessages?: DotRoomMessage[]
-): void {
-  const acc = getStoredDotAccount(accountId)
-  const targetRoomId = roomId || acc?.roomId || ''
-  if (!targetRoomId) return
+function turnForRoom(accountId: string, target: DotRoomTarget): DotTurn | undefined {
+  const turn = activeDotTurns.get(accountId)
+  if (turn?.target?.generation === target.generation && turn.target.roomId === target.roomId) return turn
+  return undefined
+}
 
-  let st = roomPollers.get(accountId)
-  if (st && !st.closed) {
-    st.roomId = targetRoomId
+export function ensureRoomPoller(accountId: string, roomId: string, seedMessages?: DotRoomMessage[]): void {
+  const acc = getStoredDotAccount(accountId)
+  if (!acc || !roomId || acc.roomId !== roomId) return
+  const target = { dotId: acc.activeDotId, roomId, generation: getDotTargetGeneration(accountId) }
+  const existing = roomPollers.get(accountId)
+  if (existing) {
     if (seedMessages) {
-      for (const m of seedMessages) {
-        st.knownSignatures.set(m.id, messageSignature(m))
-      }
+      for (const message of seedMessages) rememberRoomMessage(existing, message)
+      existing.seeded = true
     }
     return
   }
 
-  st = {
-    accountId,
-    roomId: targetRoomId,
+  const poller: RoomPollerState = {
+    target,
+    controller: new AbortController(),
     lastActiveAt: Date.now(),
     busy: false,
-    knownSignatures: new Map<string, string>(),
-    closed: false
+    seeded: Boolean(seedMessages),
+    seenMessageIds: new Map()
   }
-  if (seedMessages) {
-    for (const m of seedMessages) {
-      st.knownSignatures.set(m.id, messageSignature(m))
-    }
-  }
-  roomPollers.set(accountId, st)
+  for (const message of seedMessages ?? []) rememberRoomMessage(poller, message)
+  roomPollers.set(accountId, poller)
 
   const tick = async () => {
-    const cur = roomPollers.get(accountId)
-    if (!cur || cur.closed) return
-    const curAcc = getStoredDotAccount(accountId)
-    if (!curAcc || !cur.roomId) return
-
-    try {
-      const res = await callDotApi<{
-        items?: Record<string, unknown>[]
-        data?: Record<string, unknown>[]
-      }>(accountId, {
-        method: 'GET',
-        path: `/messaging/rooms/${encodeURIComponent(cur.roomId)}/messages`,
-        query: { limit: '12' }
-      })
-      const rawList = Array.isArray(res?.items)
-        ? res.items
-        : Array.isArray(res?.data)
-          ? res.data
-          : []
-      const msgs = rawList.map((m) => normalizeRoomMessage(m, cur.roomId)).filter((m) => m.id)
-      const hadSeed = cur.knownSignatures.size > 0
-      for (const m of msgs) {
-        const sig = messageSignature(m)
-        const prevSig = cur.knownSignatures.get(m.id)
-        cur.knownSignatures.set(m.id, sig)
-        if (hadSeed && m.role === 'bot' && (m.text || m.attachments?.length) && prevSig !== sig) {
-          cur.lastActiveAt = Date.now()
-          emitRealtime({
-            type: 'message',
-            accountId,
-            botId: curAcc.botId,
-            dotId: curAcc.activeDotId,
-            roomId: cur.roomId,
-            message: m,
-            done: true
-          })
+    if (poller.controller.signal.aborted) return
+    if (!turnForRoom(accountId, target)) {
+      const request = new AbortController()
+      poller.request = request
+      try {
+        const { messages } = await fetchRoomHistory(accountId, target, { limit: 12, signal: request.signal })
+        request.signal.throwIfAborted()
+        for (const message of messages) {
+          const fresh = rememberRoomMessage(poller, message)
+          if (poller.seeded && fresh && message.role === 'bot' && (message.text || message.attachments?.length)) {
+            poller.lastActiveAt = Date.now()
+            emitRealtime({
+              type: 'message',
+              accountId,
+              botId: getStoredDotAccount(accountId)?.botId,
+              target,
+              message,
+              done: true
+            })
+          }
         }
+        poller.seeded = true
+      } catch {
+        /* Retry transient errors on the next interval. */
+      } finally {
+        poller.request = undefined
       }
-    } catch {
-      /* ignore transient poll error */
     }
-
-    if (cur.closed) return
-    const recentlyActive = cur.busy || Date.now() - cur.lastActiveAt < 6 * 60 * 1000
-    const nextDelay = recentlyActive ? 3000 : 12000
-    cur.timer = setTimeout(() => void tick(), nextDelay)
+    if (!poller.controller.signal.aborted) {
+      const recentlyActive = poller.busy || Date.now() - poller.lastActiveAt < 6 * 60 * 1000
+      poller.timer = setTimeout(() => void tick(), recentlyActive ? 3000 : 12000)
+    }
   }
-
-  st.timer = setTimeout(() => void tick(), 3500)
+  poller.timer = setTimeout(() => void tick(), 3500)
 }
 
-export function handleCalpicoEventPayload(
+function handleCalpicoEventPayload(
   accountId: string,
   ev: Record<string, unknown>,
-  fallbackRoomId = ''
+  target: DotRoomTarget
 ): void {
-  const evType = String(ev['type'] ?? '')
-  const payload = (ev['payload'] as Record<string, unknown> | undefined) ?? ev
-  const evRoomId = String(payload['room_id'] ?? ev['room_id'] ?? fallbackRoomId)
+  if (getDotTargetGeneration(accountId) !== target.generation) return
   const acc = getStoredDotAccount(accountId)
-  const st = celsiusWatchers.get(accountId)
+  if (!acc || acc.roomId !== target.roomId || acc.activeDotId !== target.dotId) return
+  const event = normalizeCalpicoRoomEvent(ev, target.roomId)
+  if (!event) return
 
-  if (evType === 'calpico-message-add' || evType === 'calpico-message-update') {
-    const msgRaw = payload['message'] as Record<string, unknown> | undefined
-    if (!msgRaw) return
-    const msg = normalizeRoomMessage(msgRaw, evRoomId || acc?.roomId || '')
-    if (msg.role === 'bot' && (msg.text || msg.attachments?.length)) {
-      st?.seenMessageIds.add(msg.id)
-      const poller = roomPollers.get(accountId)
-      poller?.knownSignatures.set(msg.id, messageSignature(msg))
-      bumpDotRoomActivity(accountId, msg.roomId, true)
-      emitRealtime({
-        type: 'message',
-        accountId,
-        botId: acc?.botId,
-        dotId: acc?.activeDotId,
-        roomId: msg.roomId,
-        message: msg,
-        done: true
-      })
-    }
-  } else if (evType === 'calpico-is-responding-heartbeat') {
-    const typing = Boolean(payload['typing'])
-    bumpDotRoomActivity(accountId, evRoomId || acc?.roomId, typing)
-    emitRealtime({
-      type: 'activity',
-      accountId,
-      botId: acc?.botId,
-      dotId: acc?.activeDotId,
-      roomId: evRoomId || acc?.roomId || '',
-      code: typing ? 'thinking' : 'idle',
-      text: typing ? 'Dot is responding…' : undefined,
-      busy: typing
-    })
-  } else if (evType === 'calpico-room-live' || evType === 'calpico-room-live-state') {
-    const threads = Array.isArray(payload['threads'])
-      ? (payload['threads'] as Record<string, unknown>[])
-      : []
-    const first = threads[0]
-    if (!first) {
-      bumpDotRoomActivity(accountId, evRoomId || acc?.roomId, false)
-      emitRealtime({
-        type: 'activity',
-        accountId,
-        botId: acc?.botId,
-        dotId: acc?.activeDotId,
-        roomId: evRoomId || acc?.roomId || '',
-        code: 'idle',
-        text: undefined,
-        busy: false
-      })
-      return
-    }
-    const turnStatus = String(first['turn_status'] ?? '')
-    const actObj =
-      first['activity_status'] && typeof first['activity_status'] === 'object'
-        ? (first['activity_status'] as Record<string, unknown>)
-        : {}
-    const statusType = String(actObj['status_type'] ?? '')
-    const statusLabel = typeof actObj['status_label'] === 'string' ? actObj['status_label'] : undefined
-    const summary = typeof first['summary'] === 'string' ? first['summary'] : undefined
-    const busy =
-      turnStatus === 'in_progress' ||
-      (statusType !== '' && statusType.toLowerCase() !== 'ready')
-    bumpDotRoomActivity(accountId, evRoomId || acc?.roomId, busy)
-    emitRealtime({
-      type: 'activity',
-      accountId,
-      botId: acc?.botId,
-      dotId: acc?.activeDotId,
-      roomId: evRoomId || acc?.roomId || '',
-      code: busy ? statusType.toLowerCase() || 'thinking' : 'idle',
-      text: busy ? statusLabel || summary || statusType || 'Thinking…' : undefined,
-      busy
-    })
+  const turn = turnForRoom(accountId, target)
+  const route = {
+    accountId,
+    botId: turn?.botId ?? acc.botId,
+    target,
+    turnId: turn?.id
+  }
+
+  if (event.type === 'message') {
+    const poller = roomPollers.get(accountId)
+    if (poller && !rememberRoomMessage(poller, event.message)) return
+    bumpDotRoomActivity(accountId, target.roomId, true)
+    emitRealtime({ type: 'message', ...route, message: event.message, done: true })
+  } else {
+    bumpDotRoomActivity(accountId, target.roomId, event.busy)
+    const { code, text, busy } = event
+    emitRealtime({ type: 'activity', ...route, code, text, busy })
   }
 }
 
 export function closeCelsiusWatcher(accountId: string): void {
   if (accountId === '*') {
-    for (const [, v] of activeRoomLiveStreams.entries()) v.ac.abort()
-    activeRoomLiveStreams.clear()
-    for (const [, poller] of roomPollers.entries()) {
-      poller.closed = true
-      if (poller.timer) clearTimeout(poller.timer)
-    }
-    roomPollers.clear()
-    for (const [, st] of celsiusWatchers.entries()) {
-      st.closed = true
-      if (st.reconnectTimer) clearTimeout(st.reconnectTimer)
-      if (st.pingTimer) clearInterval(st.pingTimer)
-      try {
-        st.ws?.close()
-      } catch {
-        /* ignore */
-      }
-    }
-    celsiusWatchers.clear()
+    const ids = new Set([
+      ...celsiusWatchers.keys(),
+      ...roomPollers.keys(),
+      ...activeDotTurns.keys(),
+      ...nativeConnections.keys(),
+      ...runtimeInterrupts.keys(),
+      ...profileSelections.keys()
+    ])
+    for (const id of ids) disconnectDotAccount(id)
     return
   }
+
   closeRoomLiveStream(accountId)
   const poller = roomPollers.get(accountId)
   if (poller) {
-    poller.closed = true
-    if (poller.timer) clearTimeout(poller.timer)
     roomPollers.delete(accountId)
+    poller.controller.abort()
+    poller.request?.abort()
+    clearTimeout(poller.timer)
   }
-  const st = celsiusWatchers.get(accountId)
-  if (!st) return
-  st.closed = true
-  if (st.reconnectTimer) clearTimeout(st.reconnectTimer)
-  if (st.pingTimer) clearInterval(st.pingTimer)
-  try {
-    st.ws?.close()
-  } catch {
-    /* ignore */
+  const watcher = celsiusWatchers.get(accountId)
+  if (watcher) {
+    celsiusWatchers.delete(accountId)
+    watcher.controller.abort()
+    clearTimeout(watcher.reconnectTimer)
+    clearInterval(watcher.pingTimer)
+    watcher.ws?.terminate()
   }
-  celsiusWatchers.delete(accountId)
 }
 
 export function rebindDotAccountNetwork(accountId: string): void {
-  const hadWatcher = celsiusWatchers.get(accountId)
-  const hadPoller = roomPollers.get(accountId)
-  if (!hadWatcher && !hadPoller) return
-  const roomId =
-    hadPoller?.roomId ||
-    (hadWatcher ? [...hadWatcher.subscribedRooms][0] : undefined)
-  closeCelsiusWatcher(accountId)
-  void ensureCelsiusWatcher(accountId, roomId).catch(() => undefined)
+  const wasWatching = celsiusWatchers.has(accountId) || roomPollers.has(accountId)
+  disconnectDotAccount(accountId)
+  // The account proxy settings have taken over this account's routing.
+  patchStoredDotAccount(accountId, { proxyUrl: undefined })
+  if (wasWatching) void ensureCelsiusWatcher(accountId, getStoredDotAccount(accountId)?.roomId)
 }
 
 export async function ensureCelsiusWatcher(accountId: string, roomId?: string): Promise<void> {
-  if (roomId) {
-    ensureRoomPoller(accountId, roomId)
-    void triggerRoomLivePush(accountId, roomId)
-  }
-  let st = celsiusWatchers.get(accountId)
-  if (st && !st.closed && st.ws && st.ws.readyState === WebSocket.OPEN) {
-    if (roomId && !st.subscribedRooms.has(roomId)) {
-      st.subscribedRooms.add(roomId)
-      try {
-        st.ws.send(
-          JSON.stringify([
-            {
-              command: { type: 'subscribe', topic_id: `calpico-room-live:${roomId}` },
-              id: Math.floor(Math.random() * 100000) + 10
-            }
-          ])
-        )
-      } catch {
-        /* ignore */
-      }
-    }
-    return
-  }
+  const acc = getStoredDotAccount(accountId)
+  if (!acc || !roomId || acc.roomId !== roomId || profileSelections.has(accountId)) return
+  ensureRoomPoller(accountId, roomId)
+  void triggerRoomLivePush(accountId, roomId)
+  if (celsiusWatchers.has(accountId)) return
 
-  if (st && !st.closed && st.ws && st.ws.readyState === WebSocket.CONNECTING) {
-    if (roomId) st.subscribedRooms.add(roomId)
-    return
+  const target = { dotId: acc.activeDotId, roomId, generation: getDotTargetGeneration(accountId) }
+  const watcher: CelsiusWatcherState = { controller: new AbortController() }
+  celsiusWatchers.set(accountId, watcher)
+  const { signal } = watcher.controller
+  const ownsWatcher = () => !signal.aborted &&
+    celsiusWatchers.get(accountId) === watcher && getDotTargetGeneration(accountId) === target.generation
+  const reconnect = () => {
+    if (!ownsWatcher()) return
+    clearInterval(watcher.pingTimer)
+    watcher.ws = undefined
+    watcher.reconnectTimer = setTimeout(() => {
+      if (!ownsWatcher()) return
+      celsiusWatchers.delete(accountId)
+      void ensureCelsiusWatcher(accountId, roomId)
+    }, 4000)
   }
-
   try {
     const info = await callDotApi<{ websocket_url?: string }>(accountId, {
       method: 'GET',
-      path: '/celsius/ws/user'
+      path: '/celsius/ws/user',
+      signal
     })
-    if (!info?.websocket_url) return
-
-    st = {
-      accountId,
-      ws: null,
-      subscribedRooms: new Set(roomId ? [roomId] : []),
-      seenMessageIds: st?.seenMessageIds ?? new Set<string>(),
-      closed: false
+    const proxy = await resolveDotProxyUrl(accountId)
+    if (!ownsWatcher()) return
+    if (!info?.websocket_url) {
+      reconnect()
+      return
     }
-    celsiusWatchers.set(accountId, st)
-
-    const effectiveProxy = await resolveDotProxyUrl(accountId, getStoredDotAccount(accountId)?.proxyUrl)
-    const ws = new WebSocket(info.websocket_url, {
-      agent: proxyWsAgent(effectiveProxy),
-      headers: {
-        Origin: DOT_ORIGIN,
-        'User-Agent': CHROME_UA
-      }
+    const socketUrl = new URL(info.websocket_url)
+    if (socketUrl.protocol !== 'wss:') throw new DotApiError(502, 'Invalid Celsius WebSocket URL')
+    const ws = new WebSocket(socketUrl, {
+      agent: proxyWsAgent(proxy),
+      handshakeTimeout: 15_000,
+      headers: dotSocketHeaders()
     })
-    st.ws = ws
-
-    ws.on('open', () => {
-      if (!st || st.closed) return
-      if (st.pingTimer) clearInterval(st.pingTimer)
-      st.pingTimer = setInterval(() => {
-        if (!st || st.closed || ws.readyState !== WebSocket.OPEN) return
-        try {
-          ws.ping()
-        } catch {
-          /* ignore */
-        }
+    watcher.ws = ws
+    ws.on('error', () => ws.terminate())
+    ws.once('close', reconnect)
+    ws.once('open', () => {
+      if (!ownsWatcher()) return
+      watcher.pingTimer = setInterval(() => {
+        if (ownsWatcher() && ws.readyState === WebSocket.OPEN) ws.ping()
       }, 25_000)
-      const acc = getStoredDotAccount(accountId)
-      if (acc?.roomId) st.subscribedRooms.add(acc.roomId)
-      const cmds: unknown[] = [
-        {
-          command: {
-            type: 'connect',
-            presence: { type: 'presence', state: 'foreground' }
-          },
-          id: 1
-        },
-        {
-          command: {
-            type: 'subscribe',
-            topic_id: 'calpico-chatgpt-messaging'
-          },
-          id: 2
-        }
-      ]
-      let nextId = 3
-      for (const rId of st.subscribedRooms) {
-        cmds.push({
-          command: {
-            type: 'subscribe',
-            topic_id: `calpico-room-live:${rId}`
-          },
-          id: nextId++
-        })
-      }
-      try {
-        ws.send(JSON.stringify(cmds))
-      } catch {
-        /* ignore */
-      }
+      ws.send(JSON.stringify([
+        { command: { type: 'connect', presence: { type: 'presence', state: 'foreground' } }, id: 1 },
+        { command: { type: 'subscribe', topic_id: 'calpico-chatgpt-messaging' }, id: 2 },
+        { command: { type: 'subscribe', topic_id: `calpico-room-live:${roomId}` }, id: 3 }
+      ]))
     })
-
     ws.on('message', (data) => {
-      if (!st || st.closed) return
+      if (!ownsWatcher()) return
       try {
-        const frame = JSON.parse(data.toString()) as Record<string, unknown>
-        if (frame['type'] !== 'message') return
-        const ev = frame['payload'] as Record<string, unknown> | undefined
-        if (!ev || typeof ev !== 'object') return
-        handleCalpicoEventPayload(accountId, ev, roomId)
+        const event = parseCelsiusMessage(data.toString())
+        if (event) handleCalpicoEventPayload(accountId, event, target)
       } catch {
-        /* ignore malformed frame */
+        /* Ignore malformed frames. */
       }
-    })
-
-    ws.on('close', () => {
-      if (!st || st.closed) return
-      if (st.pingTimer) {
-        clearInterval(st.pingTimer)
-        st.pingTimer = undefined
-      }
-      st.ws = null
-      st.reconnectTimer = setTimeout(() => {
-        void ensureCelsiusWatcher(accountId, roomId)
-      }, 4000)
-    })
-
-    ws.on('error', () => {
-      /* handled by close */
     })
   } catch {
-    /* ignore */
+    reconnect()
   }
 }
 
@@ -2028,405 +1175,317 @@ export async function ensureCelsiusWatcher(accountId: string, roomId?: string): 
  */
 export async function sendAndWatchDotRoomReply(
   accountId: string,
-  opts: {
+  opts: DotTarget & {
+    turnId?: string
     botId?: string
-    dotId?: string
-    roomId?: string
     text: string
+    attachments?: DotUploadAttachmentInput[]
     timeoutMs?: number
-    onMessage?: (msg: DotRoomMessage, done: boolean, stillBusy?: boolean) => void
+    onMessage?: (msg: DotRoomMessage, done: boolean, stillBusy?: boolean, target?: DotTarget) => void
     onActivity?: (code: string, text: string | undefined, busy: boolean) => void
     /** The user message is in the room (before any reply). */
     onSent?: () => void
   }
-): Promise<{
-  roomId: string
-  sentMessage: DotRoomMessage
-  replies: DotRoomMessage[]
-}> {
-  if (opts.botId) {
-    patchStoredDotAccount(accountId, { botId: opts.botId })
-  }
+): Promise<{ roomId: string; sentMessage: DotRoomMessage; replies: DotRoomMessage[] }> {
+  const turn = beginDotTurn(accountId, opts.turnId, opts.botId)
+  const { signal } = turn.controller
+  try {
+    const target = await pinDotRoom(accountId, opts, signal)
+    signal.throwIfAborted()
+    requireTargetGeneration(accountId, target.generation)
+    turn.target = target
+    const poller = roomPollers.get(accountId)
+    poller?.request?.abort()
 
-  const beforeSnap = await listRoomMessages(accountId, {
-    roomId: opts.roomId,
-    dotId: opts.dotId,
-    limit: 32
-  }).catch(() => ({ roomId: opts.roomId || '', messages: [] as DotRoomMessage[] }))
-  const beforeIds = new Set(beforeSnap.messages.map((m) => m.id))
-
-  if (beforeSnap.roomId) {
-    await ensureCelsiusWatcher(accountId, beforeSnap.roomId).catch(() => undefined)
-  }
-
-  const sent = await sendRoomMessage(accountId, {
-    roomId: opts.roomId || beforeSnap.roomId || undefined,
-    dotId: opts.dotId,
-    text: opts.text
-  })
-  opts.onSent?.()
-  const roomId = sent.roomId
-  const sentId = sent.message.id
-  const sentCreatedAtMs = sent.message.createdAtMs || Date.now()
-  beforeIds.add(sentId)
-  bumpDotRoomActivity(accountId, roomId, true)
-
-  const timeoutMs = opts.timeoutMs ?? 300_000
-  const startedAt = Date.now()
-
-  const repliesById = new Map<string, DotRoomMessage>()
-  const emittedSignatures = new Map<string, string>()
-  let lastBusy = true
-  let lastReplyAt = 0
-  let idleEmptyChecks = 0
-  let recoverySent = false
-
-  opts.onActivity?.('thinking', 'Thinking…', true)
-
-  return new Promise((resolve) => {
-    let finished = false
-    let pollTimer: NodeJS.Timeout | undefined
-
-    const finish = () => {
-      if (finished) return
-      finished = true
-      if (activeRoomWatches.get(accountId) === finish) {
-        activeRoomWatches.delete(accountId)
-      }
-      if (pollTimer) clearTimeout(pollTimer)
-      unsub()
-      bumpDotRoomActivity(accountId, roomId, false)
-      opts.onActivity?.('idle', undefined, false)
-      resolve({
-        roomId,
-        sentMessage: sent.message,
-        replies: [...repliesById.values()]
-      })
+    if (opts.botId && !isEphemeralRoomTurnBotId(opts.botId)) {
+      patchStoredDotAccount(accountId, { botId: opts.botId })
     }
+    void ensureCelsiusWatcher(accountId, target.roomId)
+    const interrupt = runtimeInterrupts.get(accountId)
+    if (interrupt) await waitForDotRequest(interrupt.promise, signal)
+    const before = await fetchRoomHistory(accountId, target, { limit: 32, signal }).catch(() => undefined)
+    signal.throwIfAborted()
+    requireTargetGeneration(accountId, target.generation)
+    const sent = await sendRoomMessage(accountId, target, { ...opts, signal })
+    signal.throwIfAborted()
+    opts.onSent?.()
 
-    cancelWatchDotRoomReply(accountId)
-    activeRoomWatches.set(accountId, finish)
+    const { roomId } = target
+    const beforeIds = new Set(before?.messages.map((m) => m.id))
+    const sentId = sent.message.id
+    const sentCreatedAtMs = sent.message.createdAtMs || Date.now()
+    beforeIds.add(sentId)
+    bumpDotRoomActivity(accountId, roomId, true)
 
-    const isNewBotReply = (msg: DotRoomMessage): boolean => {
-      if (msg.role !== 'bot' || (!msg.text && !msg.attachments?.length)) return false
-      if (beforeIds.has(msg.id)) return false
-      if (msg.createdAtMs && msg.createdAtMs < sentCreatedAtMs - 5000) return false
-      return true
-    }
+    const startedAt = Date.now()
+    const repliesById = new Map<string, DotRoomMessage>()
+    const emittedSignatures = new Map<string, string>()
+    let lastBusy = true
+    let lastReplyAt = 0
+    let idleEmptyChecks = 0
+    let recoverySent = false
+    let threadId = target.threadId
 
-    const looksLikeInProgressAck = (msg: DotRoomMessage): boolean => isDotAckMessage(msg)
+    opts.onActivity?.('thinking', 'Thinking…', true)
 
-    const triggerSilentTurnRecovery = async (reason: 'transplant_idle' | 'empty_turn_idle') => {
-      if (finished || recoverySent) return
-      recoverySent = true
-      idleEmptyChecks = 0
-      lastBusy = true
-      opts.onActivity?.(
-        'thinking',
-        reason === 'transplant_idle'
-          ? 'Dot 容器刚完成自动迁移，正在自动续发任务获取回复…'
-          : 'Dot 已在内部完成计算，正在同步回复到聊天室…',
-        true
-      )
-      try {
-        await listDots(accountId, false).catch(() => undefined)
-        const followUpPrompt =
-          reason === 'transplant_idle'
-            ? `请继续直接完成刚才这条任务并把完整结果发到当前聊天室：\n\n${opts.text}`
-            : '请把你刚才针对上一条消息生成的完整结果直接发送到当前聊天室中（不要只留在内部输出）。'
-        const nudge = await sendRoomMessage(accountId, {
-          roomId,
-          dotId: opts.dotId,
-          text: followUpPrompt
-        })
-        beforeIds.add(nudge.message.id)
-      } catch {
-        /* ignore recovery error */
-      }
-    }
-
-    const checkStillBusyAndMaybeFinish = async () => {
-      if (finished || repliesById.size === 0) return
-      const allReplies = [...repliesById.values()]
-      const latestMsg = allReplies[allReplies.length - 1]!
-      const isExplicitAck = looksLikeInProgressAck(latestMsg)
-      const isTransplantOnly =
-        allReplies.every((m) => m.turnTrigger === 'aeon_transplant') && allReplies.length > 0
-
-      if (latestMsg.turnTrigger === 'aeon_transplant') {
-        await listDots(accountId, false).catch(() => undefined)
+    return await new Promise((resolve, reject) => {
+      let finished = false
+      let pollTimer: NodeJS.Timeout | undefined
+      const ownsTurn = () => !finished && !signal.aborted &&
+        activeDotTurns.get(accountId) === turn && getDotTargetGeneration(accountId) === target.generation
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(pollTimer)
+        clearTimeout(deadline)
+        signal.removeEventListener('abort', finish)
+        unsub()
+        if (signal.aborted) {
+          reject(signal.reason)
+          return
+        }
+        bumpDotRoomActivity(accountId, roomId, false)
+        opts.onActivity?.('idle', undefined, false)
+        resolve({ roomId, sentMessage: sent.message, replies: [...repliesById.values()] })
+        turn.controller.abort()
       }
 
-      const rootBusy = await isDotRootThreadBusy(accountId).catch(() => null)
-      if (rootBusy === true) {
+      const recordReply = (msg: DotRoomMessage) => {
+        if (!ownsTurn() || msg.role !== 'bot' || (!msg.text && !msg.attachments?.length)) return
+        if (beforeIds.has(msg.id) || msg.createdAtMs < sentCreatedAtMs - 5000) return
+        const signature = messageSignature(msg)
+        if (emittedSignatures.get(msg.id) === signature) return
+        rememberRoomMessage(roomPollers.get(accountId), msg)
+        repliesById.set(msg.id, msg)
+        emittedSignatures.set(msg.id, signature)
+        lastReplyAt = Date.now()
+        idleEmptyChecks = 0
+        if (opts.onMessage) {
+          opts.onMessage(msg, true, isDotAckMessage(msg), target)
+        } else {
+          emitRealtime({
+            type: 'message', accountId, botId: opts.botId ?? getStoredDotAccount(accountId)?.botId,
+            target, message: msg, done: true
+          })
+        }
+      }
+
+      const recover = async (transplant: boolean) => {
+        if (!ownsTurn() || recoverySent) return
+        recoverySent = true
+        idleEmptyChecks = 0
         lastBusy = true
         opts.onActivity?.(
           'thinking',
-          latestMsg.turnTrigger === 'aeon_transplant'
-            ? 'Dot 容器已切换并正在恢复上下文继续处理…'
-            : 'Dot 正在后台处理并生成后续回复/文件…',
+          transplant
+            ? 'Dot 容器刚完成自动迁移，正在自动续发任务获取回复…'
+            : 'Dot 已在内部完成计算，正在同步回复到聊天室…',
           true
         )
-        return
+        try {
+          const text = transplant
+            ? `请继续直接完成刚才这条任务并把完整结果发到当前聊天室：\n\n${opts.text}`
+            : '请把你刚才针对上一条消息生成的完整结果直接发送到当前聊天室中（不要只留在内部输出）。'
+          const nudge = await sendRoomMessage(accountId, target, { text, signal })
+          if (ownsTurn()) beforeIds.add(nudge.message.id)
+        } catch {
+          /* A failed recovery still allows any late reply to arrive. */
+        }
       }
-      // Even if root thread briefly reports idle right after an explicit Phase-1 ack, give an 8s grace window
-      if (isExplicitAck && Date.now() - lastReplyAt < 8_000) {
-        opts.onActivity?.('thinking', 'Dot 正在后台处理并生成后续回复/文件…', true)
-        return
-      }
-      // If the only reply was an `aeon_transplant` recovery notice and the new container went idle without answering, auto-continue once
-      // Only when Dot positively reports idle: this re-posts the prompt as the user.
-      if (isTransplantOnly && !recoverySent && rootBusy === false) {
-        await triggerSilentTurnRecovery('transplant_idle')
-        return
-      }
-      finish()
-    }
 
-    const recordAndEmitReply = (msg: DotRoomMessage) => {
-      const sig = messageSignature(msg)
-      const prevSig = emittedSignatures.get(msg.id)
-      repliesById.set(msg.id, msg)
-      if (prevSig !== sig) {
-        emittedSignatures.set(msg.id, sig)
-        lastReplyAt = Date.now()
-        idleEmptyChecks = 0
-        if (msg.turnTrigger === 'aeon_transplant') {
-          void listDots(accountId, false).catch(() => undefined)
-        }
-        const ackLike = looksLikeInProgressAck(msg)
-        opts.onMessage?.(msg, true, ackLike)
-      }
-    }
-
-    const unsub = onDotRealtimeEvent((ev) => {
-      if (ev.accountId !== accountId) return
-      if (ev.roomId && ev.roomId !== roomId) return
-      if (ev.type === 'activity') {
-        lastBusy = ev.busy
-        opts.onActivity?.(ev.code, ev.text, ev.busy)
-        if (!ev.busy && repliesById.size > 0) {
-          setTimeout(() => void checkStillBusyAndMaybeFinish(), 600)
-        }
-      } else if (ev.type === 'message') {
-        if (isNewBotReply(ev.message)) {
-          recordAndEmitReply(ev.message)
-          if (!lastBusy) {
-            setTimeout(() => void checkStillBusyAndMaybeFinish(), 600)
-          }
-        }
-      }
-    })
-
-    const pollOnce = async () => {
-      if (finished) return
-      if (Date.now() - startedAt > timeoutMs) {
-        finish()
-        return
-      }
-      void triggerRoomLivePush(accountId, roomId)
-      try {
-        const listed = await listRoomMessages(accountId, {
-          roomId,
-          after: sentId,
-          limit: 16
-        })
-        for (const m of listed.messages) {
-          if (isNewBotReply(m)) {
-            recordAndEmitReply(m)
-          }
-        }
-        if (repliesById.size > 0 && (!lastBusy || Date.now() - lastReplyAt > 2500)) {
-          await checkStillBusyAndMaybeFinish()
-          if (finished) return
-        } else if (repliesById.size === 0 && Date.now() - startedAt > 6_000) {
-          const rootBusy = await isDotRootThreadBusy(accountId).catch(() => null)
-          if (rootBusy === null) {
-            // Status unknown (no thread id / read failed): never nudge on a
-            // guess, just give up quietly after a longer wait.
-            if (Date.now() - startedAt > 60_000) idleEmptyChecks++
-          } else if (!rootBusy && !lastBusy) {
-            idleEmptyChecks++
-          } else if (!rootBusy && Date.now() - startedAt > 15_000) {
-            idleEmptyChecks++
-          } else {
-            idleEmptyChecks = 0
-          }
-          if (idleEmptyChecks >= 2) {
-            if (!recoverySent && rootBusy === false) {
-              await triggerSilentTurnRecovery('empty_turn_idle')
-            } else if (idleEmptyChecks >= 4 || (rootBusy === null && idleEmptyChecks >= 2)) {
+      const checkRootBusy = () => threadId ? isDotRootThreadBusy(accountId, threadId, signal) : Promise.resolve(null)
+      const pollOnce = async () => {
+        if (!ownsTurn()) return
+        void triggerRoomLivePush(accountId, roomId)
+        try {
+          const listed = await fetchRoomHistory(accountId, target, { after: sentId, limit: 16, signal })
+          if (!ownsTurn()) return
+          for (const msg of listed.messages) recordReply(msg)
+          const replies = [...repliesById.values()]
+          const latest = replies.at(-1)
+          if (latest && (!lastBusy || Date.now() - lastReplyAt > 2500)) {
+            const transplant = latest.turnTrigger === 'aeon_transplant'
+            if (transplant && target.dotId) {
+              const profile = await getDot(accountId, target.dotId, signal)
+              if (!ownsTurn()) return
+              if (profile.messagingRoomId !== roomId) {
+                finish()
+                return
+              }
+              threadId = profile.activeRootThreadId
+            }
+            const rootBusy = await checkRootBusy()
+            if (!ownsTurn()) return
+            if (rootBusy || (isDotAckMessage(latest) && Date.now() - lastReplyAt < 8000)) {
+              lastBusy = true
+              opts.onActivity?.('thinking', 'Dot 正在后台处理并生成后续回复/文件…', true)
+            } else if (!recoverySent && rootBusy === false && replies.every((m) => m.turnTrigger === 'aeon_transplant')) {
+              await recover(true)
+            } else {
               finish()
-              return
+            }
+          } else if (!latest && Date.now() - startedAt > 6000) {
+            const rootBusy = await checkRootBusy()
+            if (!ownsTurn()) return
+            const quietFor = Date.now() - startedAt
+            if (rootBusy === null) {
+              if (quietFor > 60_000) idleEmptyChecks++
+            } else if (!rootBusy && (!lastBusy || quietFor > 15_000)) {
+              idleEmptyChecks++
+            } else {
+              idleEmptyChecks = 0
+            }
+            if (idleEmptyChecks >= 2) {
+              if (!recoverySent && rootBusy === false) await recover(false)
+              else if (idleEmptyChecks >= 4 || rootBusy === null) finish()
             }
           }
+        } catch {
+          /* Retry transient poll errors while the same turn is active. */
         }
-      } catch {
-        /* ignore transient poll error */
+        if (ownsTurn()) pollTimer = setTimeout(() => void pollOnce(), 1800)
       }
-      if (!finished) {
-        pollTimer = setTimeout(() => void pollOnce(), 1800)
-      }
-    }
 
-    pollTimer = setTimeout(() => void pollOnce(), 1400)
-  })
+      const unsub = onDotRealtimeEvent((event) => {
+        if (!ownsTurn() || event.accountId !== accountId || event.turnId !== turn.id) return
+        if (event.type === 'activity') {
+          lastBusy = event.busy
+          opts.onActivity?.(event.code, event.text, event.busy)
+        } else {
+          recordReply(event.message)
+        }
+      })
+      const deadline = setTimeout(finish, opts.timeoutMs ?? 300_000)
+      signal.addEventListener('abort', finish, { once: true })
+      if (signal.aborted) finish()
+      else pollTimer = setTimeout(() => void pollOnce(), 1400)
+    })
+  } finally {
+    if (activeDotTurns.get(accountId) === turn) activeDotTurns.delete(accountId)
+  }
 }
 
 // ============================================================================
 // Codex Cloud App-Server WebSocket (`wss://codex-cloud-backend.chatgpt.com/`)
 // ============================================================================
 
-interface ActiveNativeSession {
-  ws: WebSocket
-  threadId?: string
-  turnId?: string
-}
-
-const activeNativeSessions = new Map<string, ActiveNativeSession>()
-
-export async function interruptNativeTurn(accountId: string): Promise<void> {
-  const active = activeNativeSessions.get(accountId)
-  if (!active || active.ws.readyState !== WebSocket.OPEN) return
-  if (active.threadId && active.turnId) {
-    try {
-      active.ws.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: 999,
-          method: 'turn/interrupt',
-          params: { threadId: active.threadId, turnId: active.turnId }
-        })
-      )
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 async function withAppServerWs<T>(
   accountId: string,
-  fn: ( helpers: {
+  fn: (helpers: {
     call: (method: string, params?: unknown) => Promise<unknown>
     ws: WebSocket
     account: DotStoredAccount
+    signal: AbortSignal
   }) => Promise<T>,
-  timeoutMs = 35_000
+  timeoutMs = 35_000,
+  turnSignal?: AbortSignal
 ): Promise<T> {
-  const acc = await ensureValidDotAccount(accountId)
-  const effectiveProxy = await resolveDotProxyUrl(accountId, acc.proxyUrl)
-  return new Promise<T>((resolve, reject) => {
-    const ws = new WebSocket(
-      DOT_APP_SERVER_WS_URL,
-      ['codex-app-server', 'codex-client.browser', `openai-bearer.${acc.accessToken}`],
-      {
-        agent: proxyWsAgent(effectiveProxy),
-        headers: {
-          Origin: DOT_ORIGIN,
-          'User-Agent': CHROME_UA
+  const controller = new AbortController()
+  const signal = turnSignal ? AbortSignal.any([turnSignal, controller.signal]) : controller.signal
+  const close = (error: Error) => controller.abort(error)
+  const connections = nativeConnections.get(accountId) ?? new Set()
+  connections.add(close)
+  nativeConnections.set(accountId, connections)
+  const timeout = setTimeout(() => close(new DotApiError(504, 'Dot App-Server WebSocket timed out')), timeoutMs)
+  const revision = getDotCredentialRevision(accountId)
+  try {
+    const account = await ensureValidDotAccount(accountId, signal)
+    const effectiveProxy = await waitForDotRequest(resolveDotProxyUrl(accountId), signal)
+    signal.throwIfAborted()
+    requireCredentialRevision(accountId, revision)
+    return await new Promise<T>((resolve, reject) => {
+      const ws = new WebSocket(
+        DOT_APP_SERVER_WS_URL,
+        dotAppServerProtocols(account),
+        {
+          agent: proxyWsAgent(effectiveProxy),
+          headers: dotSocketHeaders()
         }
+      )
+
+      let nextId = 1
+      let settled = false
+      const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>()
+      const cleanup = (error: unknown) => {
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        ws.off('message', onResponse)
+        ws.off('open', onOpen)
+        ws.off('close', onClose)
+        for (const request of pending.values()) request.reject(error)
+        pending.clear()
+        controller.abort(error)
+        if (ws.readyState === WebSocket.CONNECTING) ws.terminate()
+        else ws.close()
       }
-    )
-
-    let nextId = 1
-    const pending = new Map<
-      number,
-      { resolve: (v: unknown) => void; reject: (e: Error) => void }
-    >()
-    let settled = false
-
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try {
-        ws.close()
-      } catch {
-        /* ignore */
+      const fail = (error: unknown) => {
+        if (settled) return
+        cleanup(error)
+        reject(error)
       }
-      reject(new DotApiError(504, 'Dot App-Server WebSocket timed out'))
-    }, timeoutMs)
+      const onAbort = () => fail(signal.reason)
+      const onClose = () => fail(new DotApiError(502, 'App-Server WebSocket closed unexpectedly'))
 
-    const cleanup = () => {
-      clearTimeout(timer)
-      try {
-        ws.close()
-      } catch {
-        /* ignore */
-      }
-    }
-
-    const call = (method: string, params: unknown = {}): Promise<unknown> =>
-      new Promise((res, rej) => {
-        const id = nextId++
-        pending.set(id, { resolve: res, reject: rej })
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }))
-      })
-
-    ws.on('message', (data) => {
-      try {
-        const msg = JSON.parse(data.toString()) as {
-          id?: number
-          result?: unknown
-          error?: { code?: number; message?: string }
-        }
-        if (typeof msg.id === 'number' && pending.has(msg.id)) {
-          const p = pending.get(msg.id)!
-          pending.delete(msg.id)
-          if (msg.error) {
-            p.reject(new DotApiError(400, msg.error.message || 'JSON-RPC error', msg.error))
-          } else {
-            p.resolve(msg.result)
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-    })
-
-    ws.on('open', async () => {
-      try {
-        await call('initialize', {
-          clientInfo: {
-            name: 'chatgpt-web',
-            title: 'ChatGPT Dot',
-            version: '1.0.0'
-          },
-          capabilities: {
-            experimentalApi: true
+      const call = (method: string, params: unknown = {}): Promise<unknown> =>
+        new Promise((resolveCall, rejectCall) => {
+          signal.throwIfAborted()
+          const id = nextId++
+          pending.set(id, { resolve: resolveCall, reject: rejectCall })
+          try {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }), (error) => {
+              if (error) fail(error)
+            })
+          } catch (error) {
+            fail(error)
           }
         })
-        ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }))
-        const out = await fn({ call, ws, account: acc })
-        if (!settled) {
-          settled = true
-          cleanup()
+
+      const onResponse = (data: WebSocket.RawData) => {
+        try {
+          const msg = parseDotJsonObject(data.toString())
+          if (!msg) return
+          const id = msg['id']
+          if (typeof id !== 'number') return
+          const request = pending.get(id)
+          if (!request) return
+          pending.delete(id)
+          const error = msg['error'] as { message?: string } | undefined
+          if (error) request.reject(new DotApiError(400, error.message || 'JSON-RPC error', error))
+          else request.resolve(msg['result'])
+        } catch {
+          /* Ignore malformed frames. */
+        }
+      }
+      const onOpen = async () => {
+        try {
+          await call('initialize', {
+            clientInfo: { name: 'chatgpt-web', title: 'ChatGPT Dot', version: '1.0.0' },
+            capabilities: { experimentalApi: true }
+          })
+          signal.throwIfAborted()
+          ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }))
+          const out = await fn({ call, ws, account, signal })
+          if (settled) return
+          cleanup(new DotApiError(499, 'Dot App-Server request ended'))
           resolve(out)
-        }
-      } catch (err) {
-        if (!settled) {
-          settled = true
-          cleanup()
-          reject(err instanceof Error ? err : new Error(String(err)))
+        } catch (error) {
+          fail(error)
         }
       }
-    })
 
-    ws.on('error', (err) => {
-      if (!settled) {
-        settled = true
-        cleanup()
-        reject(err)
-      }
+      ws.on('error', fail)
+      ws.once('close', () => ws.off('error', fail))
+      ws.once('close', onClose)
+      ws.on('message', onResponse)
+      ws.once('open', onOpen)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
     })
-
-    ws.on('close', () => {
-      if (!settled) {
-        settled = true
-        clearTimeout(timer)
-        reject(new DotApiError(502, 'App-Server WebSocket closed unexpectedly'))
-      }
-    })
-  })
+  } finally {
+    clearTimeout(timeout)
+    connections.delete(close)
+    if (connections.size === 0) nativeConnections.delete(accountId)
+  }
 }
 
 export async function getDotRateLimits(accountId: string): Promise<unknown> {
@@ -2479,8 +1538,12 @@ export async function streamDotNativeTurn(
   accountId: string,
   opts: {
     text: string
+    turnId?: string
+    threadId?: string
+    signal?: AbortSignal
     model?: string
     effort?: string
+    onSent?: () => void
     onDelta?: (args: {
       messageId: string
       text: string
@@ -2491,27 +1554,75 @@ export async function streamDotNativeTurn(
     onActivity?: (code: string, text: string | undefined, busy: boolean) => void
   }
 ): Promise<{ messageId: string; text: string; threadId: string; tools: MuseToolCallView[] }> {
-  const acc = await ensureValidDotAccount(accountId)
-  const model = opts.model || acc.model || 'gpt-6-astra'
-  const effort = opts.effort || acc.effort || 'medium'
+  requireStableDotProfile(accountId)
+  opts.signal?.throwIfAborted()
+  const turn = beginDotTurn(accountId, opts.turnId)
+  const signal = opts.signal
+    ? AbortSignal.any([opts.signal, turn.controller.signal])
+    : turn.controller.signal
 
-  return withAppServerWs(
-    accountId,
-    async ({ call, ws }) => {
+  try {
+    return await withAppServerWs(accountId, async ({ call, ws, account, signal }) => {
+      const model = opts.model || account.model || 'gpt-6-astra'
+      const effort = opts.effort || account.effort || 'medium'
       opts.onActivity?.('thinking', `Running ${model}…`, true)
-      const started = (await call('thread/start', {
-        model,
-        serviceTier: 'fast',
-        approvalPolicy: 'never'
-      })) as { thread?: { id?: string } }
-      const threadId = started?.thread?.id || randomUUID()
 
-      const sessionState: ActiveNativeSession = { ws, threadId }
-      activeNativeSessions.set(accountId, sessionState)
+      let threadId = ''
+      const requestedThreadId = opts.threadId?.trim()
+      if (requestedThreadId) {
+        try {
+          const resumed = (await call('thread/resume', {
+            threadId: requestedThreadId,
+            model,
+            serviceTier: 'fast',
+            approvalPolicy: 'never'
+          })) as { thread?: { id?: string } } | undefined
+          threadId = resumed?.thread?.id || requestedThreadId
+        } catch {
+          try {
+            const readRes = (await call('thread/read', { threadId: requestedThreadId })) as
+              | { thread?: { id?: string } }
+              | undefined
+            if (readRes?.thread?.id) {
+              threadId = readRes.thread.id
+            } else if (readRes) {
+              threadId = requestedThreadId
+            }
+          } catch {
+            /* fall back to thread/start */
+          }
+        }
+      }
+      if (!threadId) {
+        const started = (await call('thread/start', {
+          model,
+          serviceTier: 'fast',
+          approvalPolicy: 'never'
+        })) as { thread?: { id?: string } }
+        threadId = started?.thread?.id || randomUUID()
+      }
 
+      signal.throwIfAborted()
+      let remoteTurnId: string | undefined
+      const interrupt = () => {
+        if (!remoteTurnId || ws.readyState !== WebSocket.OPEN) return
+        ws.send(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 999,
+          method: 'turn/interrupt',
+          params: { threadId, turnId: remoteTurnId }
+        }))
+      }
+      turn.interruptNative = interrupt
       let messageId = `dot_native_${randomUUID()}`
       let fullText = ''
       const toolsMap = new Map<string, MuseToolCallView>()
+      let sentNotified = false
+      const notifySent = () => {
+        if (sentNotified) return
+        sentNotified = true
+        opts.onSent?.()
+      }
 
       return new Promise<{
         messageId: string
@@ -2519,19 +1630,37 @@ export async function streamDotNativeTurn(
         threadId: string
         tools: MuseToolCallView[]
       }>((resolve, reject) => {
-        const onMsg = (data: WebSocket.RawData) => {
-          try {
-            const frame = JSON.parse(data.toString()) as {
-              method?: string
-              params?: Record<string, unknown>
-            }
-            if (!frame.method) return
-            const p = frame.params ?? {}
+        let settled = false
+        const cleanupSession = () => {
+          ws.off('message', onMsg)
+          signal.removeEventListener('abort', abortTurn)
+          turn.interruptNative = undefined
+        }
+        const fail = (error: unknown) => {
+          if (settled) return
+          settled = true
+          cleanupSession()
+          reject(error)
+        }
+        const abortTurn = () => fail(signal.reason)
 
-            if (frame.method === 'turn/started') {
+        const onMsg = (data: WebSocket.RawData) => {
+          if (settled || signal.aborted || activeDotTurns.get(accountId) !== turn) return
+          try {
+            const frame = parseDotJsonObject(data.toString())
+            const method = frame?.['method']
+            if (!method) return
+            const p = asObj(frame['params']) ?? {}
+            const eventThreadId = p['threadId']
+            const eventTurnId = p['turnId'] ?? (p['turn'] as { id?: unknown } | undefined)?.id
+            if (typeof eventThreadId === 'string' && eventThreadId !== threadId) return
+            if (remoteTurnId && typeof eventTurnId === 'string' && eventTurnId !== remoteTurnId) return
+
+            if (method === 'turn/started') {
+              notifySent()
               const turn = p['turn'] as { id?: string } | undefined
-              if (turn?.id) sessionState.turnId = turn.id
-            } else if (frame.method === 'item/started') {
+              if (turn?.id) remoteTurnId = turn.id
+            } else if (method === 'item/started') {
               const item = p['item'] as Record<string, unknown> | undefined
               if (!item) return
               const itemType = String(item['type'] ?? '')
@@ -2539,12 +1668,7 @@ export async function streamDotNativeTurn(
               if (itemType === 'agentMessage') {
                 messageId = `dot_${itemId}`
               } else if (itemType !== 'userMessage' && itemType !== 'reasoning') {
-                toolsMap.set(itemId, {
-                  id: itemId,
-                  name: String(item['tool'] ?? item['command'] ?? itemType),
-                  status: 'running',
-                  summary: typeof item['command'] === 'string' ? item['command'] : undefined
-                })
+                toolsMap.set(itemId, normalizeDotNativeTool(item, itemId, itemType))
                 opts.onActivity?.('tool', `Running ${itemType}…`, true)
                 opts.onDelta?.({
                   messageId,
@@ -2553,7 +1677,7 @@ export async function streamDotNativeTurn(
                   tools: [...toolsMap.values()]
                 })
               }
-            } else if (frame.method === 'item/agentMessage/delta') {
+            } else if (method === 'item/agentMessage/delta') {
               const delta = typeof p['delta'] === 'string' ? p['delta'] : ''
               if (delta) {
                 fullText += delta
@@ -2564,7 +1688,7 @@ export async function streamDotNativeTurn(
                   ...(toolsMap.size > 0 ? { tools: [...toolsMap.values()] } : {})
                 })
               }
-            } else if (frame.method === 'item/completed') {
+            } else if (method === 'item/completed') {
               const item = p['item'] as Record<string, unknown> | undefined
               if (!item) return
               const itemType = String(item['type'] ?? '')
@@ -2578,9 +1702,10 @@ export async function streamDotNativeTurn(
                 const prev = toolsMap.get(itemId)!
                 toolsMap.set(itemId, { ...prev, status: 'completed' })
               }
-            } else if (frame.method === 'turn/completed') {
-              ws.off('message', onMsg)
-              activeNativeSessions.delete(accountId)
+            } else if (method === 'turn/completed') {
+              if (settled) return
+              settled = true
+              cleanupSession()
               opts.onActivity?.('idle', undefined, false)
               opts.onDelta?.({
                 messageId,
@@ -2601,6 +1726,11 @@ export async function streamDotNativeTurn(
         }
 
         ws.on('message', onMsg)
+        signal.addEventListener('abort', abortTurn, { once: true })
+        if (signal.aborted) {
+          abortTurn()
+          return
+        }
 
         call('turn/start', {
           threadId,
@@ -2608,16 +1738,18 @@ export async function streamDotNativeTurn(
           model,
           effort,
           serviceTier: 'fast'
-        }).catch((err) => {
-          ws.off('message', onMsg)
-          activeNativeSessions.delete(accountId)
-          opts.onActivity?.('idle', undefined, false)
-          reject(err)
         })
+          .then((response) => {
+            if (settled || signal.aborted) return
+            const result = response as { turn?: { id?: string } } | undefined
+            remoteTurnId ??= result?.turn?.id
+            notifySent()
+          }, fail)
       })
-    },
-    120_000
-  )
+    }, 120_000, signal)
+  } finally {
+    if (activeDotTurns.get(accountId) === turn) activeDotTurns.delete(accountId)
+  }
 }
 
 // ============================================================================
@@ -2666,31 +1798,21 @@ export async function deleteDotPage(accountId: string, pageId: string): Promise<
  * thread id, or the read failed); callers must not treat that as idle,
  * because idle triggers an automatic follow-up message.
  */
-export async function isDotRootThreadBusy(accountId: string, threadId?: string): Promise<boolean | null> {
+export async function isDotRootThreadBusy(accountId: string, threadId?: string, signal?: AbortSignal): Promise<boolean | null> {
   const acc = getStoredDotAccount(accountId)
   const tid = threadId || acc?.threadId
   if (!tid) return null
   try {
-    const res = (await withAppServerWs(
+    const res = await withAppServerWs(
       accountId,
       ({ call }) => call('thread/read', { threadId: tid }),
-      6_000
-    )) as { thread?: { status?: { type?: string } } }
-    const statusType = String(res?.thread?.status?.type ?? 'idle').toLowerCase()
-    return statusType !== 'idle' && statusType !== 'ready' && statusType !== 'completed'
+      6_000,
+      signal
+    )
+    return normalizeDotThreadBusy(res)
   } catch {
     return null
   }
-}
-
-export interface DotMemorySnapshotResult {
-  markdown: string
-  goal?: string
-  globalMemoriesCount: number
-  roomMessagesCount: number
-  sourceHandle?: string
-  sourceDotId?: string
-  exportedAt: string
 }
 
 /**
@@ -2724,9 +1846,7 @@ export async function exportDotMemorySnapshot(
   }
 
   const [memRes, goalRes, roomRes] = await Promise.all([
-    callDotApi<{
-      memories?: Array<{ id?: string; content?: string; updated_at?: string }>
-    }>(accountId, { method: 'GET', path: '/memories' }).catch(() => null),
+    callDotApi(accountId, { method: 'GET', path: '/memories' }).catch(() => null),
     getDotThreadGoal(accountId, acc.threadId).catch(() => null),
     listRoomMessages(accountId, {
       roomId: opts?.roomId ?? acc.roomId,
@@ -2735,76 +1855,7 @@ export async function exportDotMemorySnapshot(
     }).catch(() => ({ roomId: acc.roomId || '', messages: [] as DotRoomMessage[] }))
   ])
 
-  const globalMemories = Array.isArray(memRes?.memories)
-    ? memRes.memories.filter((m) => typeof m?.content === 'string' && m.content.trim())
-    : []
-
-  const goalObj =
-    goalRes && typeof goalRes === 'object' ? (goalRes as Record<string, unknown>) : null
-  const goalStr = typeof goalObj?.['goal'] === 'string' ? goalObj['goal'].trim() : ''
-
-  // Find the latest `# Dot 记忆快照` compiled by Dot in the room (messages are newest-first or chronological; sort by createdAtMs)
-  const sortedMsgs = [...roomRes.messages].sort((a, b) => a.createdAtMs - b.createdAtMs)
-  const snapshotMsgs = sortedMsgs.filter(
-    (m) =>
-      m.role === 'bot' &&
-      (m.text.includes('# Dot 记忆快照') ||
-        (m.text.includes('## 1. 身份') && m.text.includes('## 2. 项目')))
-  )
-  const latestDotSnapshot =
-    snapshotMsgs.length > 0 ? snapshotMsgs[snapshotMsgs.length - 1]!.text.trim() : ''
-
-  const exportedAt = new Date().toISOString()
-  const lines: string[] = []
-
-  if (latestDotSnapshot) {
-    lines.push(latestDotSnapshot)
-    lines.push('')
-    lines.push('---')
-    lines.push(
-      `> 元信息：导出自账号 \`${acc.email || acc.displayName || accountId}\` (${acc.planType || 'dot'}) · Dot \`${acc.activeDotId || 'default'}\` · ${exportedAt}`
-    )
-  } else {
-    lines.push('# Dot 记忆快照')
-    lines.push(
-      `> 导出自账号 \`${acc.email || acc.displayName || accountId}\` (${acc.planType || 'dot'}) · Dot \`${acc.activeDotId || 'default'}\` · ${exportedAt}`
-    )
-  }
-
-  if (goalStr) {
-    lines.push('')
-    lines.push('## 长期目标 (Thread Goal)')
-    lines.push(`- ${goalStr}`)
-  }
-
-  if (globalMemories.length > 0) {
-    lines.push('')
-    lines.push('## ChatGPT 全局记忆库 (/backend-api/memories)')
-    for (const m of globalMemories) {
-      lines.push(`- ${m.content!.trim()}`)
-    }
-  }
-
-  if (!latestDotSnapshot && sortedMsgs.length > 0) {
-    lines.push('')
-    lines.push('## 近期关键对话记录 (Calpico Room)')
-    const recent = sortedMsgs.slice(-14)
-    for (const m of recent) {
-      const speaker = m.role === 'user' ? '用户' : 'Dot'
-      const clean = m.text.replace(/\n{3,}/g, '\n\n').trim()
-      lines.push(`- **${speaker}**：${clean}`)
-    }
-  }
-
-  return {
-    markdown: lines.join('\n').trim(),
-    goal: goalStr || undefined,
-    globalMemoriesCount: globalMemories.length,
-    roomMessagesCount: sortedMsgs.length,
-    sourceHandle: acc.email || acc.displayName,
-    sourceDotId: acc.activeDotId,
-    exportedAt
-  }
+  return formatDotMemorySnapshot(acc, accountId, memRes, goalRes, roomRes.messages, new Date().toISOString())
 }
 
 /**
@@ -2822,7 +1873,7 @@ export async function importDotMemorySnapshot(
     dotId?: string
     roomId?: string
     onActivity?: (code: string, text: string | undefined, busy: boolean) => void
-    onMessage?: (msg: DotRoomMessage, done: boolean) => void
+    onMessage?: (msg: DotRoomMessage, done: boolean, stillBusy?: boolean, target?: DotTarget) => void
   }
 ): Promise<{
   roomId: string
@@ -2835,14 +1886,7 @@ export async function importDotMemorySnapshot(
     throw new DotApiError(400, '记忆快照内容不能为空')
   }
 
-  // Extract goal from markdown if not explicitly passed
-  let goalToRestore = opts.goal?.trim()
-  if (!goalToRestore) {
-    const goalMatch = markdown.match(/##\s*长期目标[^\n]*\n+-\s*([^\n]+)/)
-    if (goalMatch?.[1]) {
-      goalToRestore = goalMatch[1].trim()
-    }
-  }
+  const goalToRestore = dotSnapshotGoal(markdown, opts.goal)
 
   if (goalToRestore) {
     await setDotThreadGoal(accountId, goalToRestore).catch(() => undefined)

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.OfflineSyncInnerPayload
 import com.qybaihe.botark.model.OfflineSyncOuterBundle
@@ -16,6 +17,7 @@ import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedGroup
+import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.service.DesktopBridgeClient
@@ -23,11 +25,14 @@ import com.qybaihe.botark.service.DesktopBridgeException
 import com.qybaihe.botark.service.DirectHermesClient
 import com.qybaihe.botark.service.SecureVault
 import com.qybaihe.botark.service.SyncCrypto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -102,10 +107,13 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _uiState = MutableStateFlow(BotArkUiState())
     val uiState: StateFlow<BotArkUiState> = _uiState.asStateFlow()
+    private val commandErrorChannel = Channel<String>(Channel.BUFFERED)
+    val commandErrors = commandErrorChannel.receiveAsFlow()
 
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
     private val directJobs = mutableMapOf<String, Job>()
+    private val pendingDesktopApprovals = mutableSetOf<Pair<String, String>>()
 
     init {
         val desktop = vault.loadPairedDesktop()
@@ -358,10 +366,28 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun sendMessage(bot: SyncedBot, text: String) {
+    fun sendMessage(
+        bot: SyncedBot,
+        text: String,
+        attachments: List<MobileOutboundAttachment> = emptyList()
+    ) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val clientMsgId = "and_msg_${UUID.randomUUID().toString().take(10)}"
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        val clientMsgId = "and_msg_${UUID.randomUUID()}"
+        val optimisticMedia = attachments.takeIf { it.isNotEmpty() }?.map { att ->
+            val kind = when {
+                att.mimeType.startsWith("image/") -> "image"
+                att.mimeType.startsWith("video/") -> "video"
+                att.mimeType.startsWith("audio/") -> "audio"
+                else -> "file"
+            }
+            SyncedMediaPart(
+                kind = kind,
+                path = att.dataUrl,
+                name = att.name,
+                mimeType = att.mimeType
+            )
+        }
         val userMsg = SyncedMessage(
             id = clientMsgId,
             botId = bot.id,
@@ -369,23 +395,31 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             role = "user",
             text = trimmed,
             createdAt = System.currentTimeMillis().toDouble(),
-            delivery = "sending"
+            delivery = "sending",
+            media = optimisticMedia
         )
-        appendOrUpdateMessage(bot.id, userMsg)
-
         val state = _uiState.value
         val desktop = state.pairedDesktop
         if (desktop != null && state.connectionState.isBridgeConnected) {
-            setTyping(bot.id, true)
+            appendOrUpdateMessage(bot.id, userMsg.copy(isLocalRelayMessage = true))
             viewModelScope.launch {
                 try {
-                    bridge.sendMessage(desktop, bot.id, trimmed, clientMsgId)
-                    markDelivery(bot.id, clientMsgId, "sent", null)
+                    val messageId = bridge.sendMessage(desktop, bot.id, trimmed, clientMsgId, attachments)
+                    if (messageId != clientMsgId) updateLocalRelayMessage(bot.id, clientMsgId) { null }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    setTyping(bot.id, false)
-                    markDelivery(bot.id, clientMsgId, "failed", e.message)
+                    updateLocalRelayMessage(bot.id, clientMsgId) {
+                        it.copy(delivery = "failed", error = e.message ?: "发送失败")
+                    }
                 }
             }
+            return
+        }
+        appendOrUpdateMessage(bot.id, userMsg)
+
+        if (attachments.isNotEmpty() && trimmed.isEmpty()) {
+            markDelivery(bot.id, clientMsgId, "failed", "发送图片或视频需要连接电脑端")
             return
         }
 
@@ -451,18 +485,22 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopGeneration(bot: SyncedBot) {
-        setTyping(bot.id, false)
         directJobs.remove(bot.id)?.cancel()
         val desktop = _uiState.value.pairedDesktop
         if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
-            viewModelScope.launch { bridge.stopGeneration(desktop, bot.id) }
+            launchDesktopCommand("停止生成失败") {
+                bridge.stopGeneration(desktop, bot.id)
+                setTyping(bot.id, false)
+            }
+        } else {
+            setTyping(bot.id, false)
         }
     }
 
     fun startNewSession(bot: SyncedBot) {
         val desktop = _uiState.value.pairedDesktop
         if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
-            viewModelScope.launch { bridge.startNewSession(desktop, bot.id) }
+            launchDesktopCommand("新建会话失败") { bridge.startNewSession(desktop, bot.id) }
         } else {
             _uiState.update { st ->
                 val bots = st.snapshot.bots.map {
@@ -477,22 +515,46 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun decideApproval(item: PendingApprovalItem, decision: String) {
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop != null && state.connectionState.isBridgeConnected) {
+            launchDesktopCommand("审批提交失败") {
+                val key = item.accountId to item.approval.id
+                if (!pendingDesktopApprovals.add(key)) return@launchDesktopCommand
+                try {
+                    bridge.decideApproval(desktop, item.accountId, item.platformId, item.approval.id, decision)
+                    dismissApproval(item)
+                } finally {
+                    pendingDesktopApprovals.remove(key)
+                }
+            }
+        } else if (item.platformId == PlatformId.HERMES) {
+            val credential = state.directHermesCredentials.firstOrNull { it.accountId == item.accountId } ?: return
+            dismissApproval(item)
+            viewModelScope.launch {
+                runCatching { directHermes.decideApproval(credential, item.approval.id, decision) }
+            }
+        }
+    }
+
+    private fun dismissApproval(item: PendingApprovalItem) {
         _uiState.update { st ->
             val map = st.snapshot.approvals.toMutableMap()
             map[item.accountId] = map[item.accountId].orEmpty().filterNot { it.id == item.approval.id }
             st.copy(snapshot = st.snapshot.copy(approvals = map))
         }
-        val state = _uiState.value
-        val desktop = state.pairedDesktop
+    }
+
+    private fun launchDesktopCommand(failure: String, action: suspend () -> Unit) {
         viewModelScope.launch {
-            if (desktop != null && state.connectionState.isBridgeConnected) {
-                runCatching {
-                    bridge.decideApproval(desktop, item.accountId, item.platformId, item.approval.id, decision)
-                }
-            } else if (item.platformId == PlatformId.HERMES) {
-                state.directHermesCredentials.firstOrNull { it.accountId == item.accountId }?.let { cred ->
-                    runCatching { directHermes.decideApproval(cred, item.approval.id, decision) }
-                }
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DesktopBridgeException) {
+                commandErrorChannel.send(e.message ?: failure)
+            } catch (_: Exception) {
+                commandErrorChannel.send(failure)
             }
         }
     }
@@ -519,9 +581,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private fun handleWsEnvelope(env: MobileWsEnvelope) {
         when (env.type) {
             "snapshot" -> env.snapshot?.let { snap ->
-                val mergedSnap = mergeWithLocalStandalone(_uiState.value.snapshot, snap)
-                vault.saveSnapshotCache(mergedSnap)
-                _uiState.update { it.copy(snapshot = mergedSnap) }
+                _uiState.update { it.copy(snapshot = mergeWithLocalStandalone(it.snapshot, snap)) }
+                vault.saveSnapshotCache(_uiState.value.snapshot)
             }
             "message_delta" -> {
                 val botId = env.botId ?: return
@@ -576,8 +637,9 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun mergeWithLocalStandalone(
         current: WorkspaceSnapshot,
-        incoming: WorkspaceSnapshot
+        desktop: WorkspaceSnapshot
     ): WorkspaceSnapshot {
+        val incoming = desktop.carryingLocalRelayMessages(current)
         val incomingIds = incoming.bots.mapTo(hashSetOf()) { it.id }
         val localOnly = current.bots.filter {
             (it.isStandaloneWeb || it.id.startsWith("bot_and_")) && it.id !in incomingIds
@@ -627,6 +689,16 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             }
             val map = st.snapshot.messages.toMutableMap().apply { put(botId, list) }
             st.copy(snapshot = st.snapshot.copy(messages = map))
+        }
+    }
+
+    private fun updateLocalRelayMessage(botId: String, messageId: String, change: (SyncedMessage) -> SyncedMessage?) {
+        _uiState.update { state ->
+            val list = state.snapshot.messages[botId] ?: return@update state
+            val updated = list.mapNotNull { message ->
+                if (message.id == messageId && message.isLocalRelayMessage) change(message) else message
+            }
+            state.copy(snapshot = state.snapshot.copy(messages = state.snapshot.messages + (botId to updated)))
         }
     }
 

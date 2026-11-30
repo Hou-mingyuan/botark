@@ -1,4 +1,6 @@
-import { useRef, useState } from 'react'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { Sparkles } from 'lucide-react'
 import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
 import {
@@ -12,10 +14,11 @@ import {
   type BotShape
 } from '@/components/ui/GrokBotMark'
 import { avatarFromFile } from '@/lib/avatarImage'
+import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { useBotStore } from '@/store/botStore'
 import type { Bot } from '@/types'
-import { t } from '@/lib/i18n'
+import { useT } from '@/lib/i18n'
 
 interface BotAvatarEditorDialogProps {
   bot: Bot
@@ -29,36 +32,116 @@ interface BotAvatarEditorDialogProps {
  * - Photo tab: upload custom image or switch back to animated Bot
  */
 export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEditorDialogProps) {
+  useDesktopLocale()
+  const t = useT()
   const setBotAvatar = useBotStore((s) => s.setBotAvatar)
   const setBotCharacter = useBotStore((s) => s.setBotCharacter)
+  const renameBot = useBotStore((s) => s.renameBot)
   const [tab, setTab] = useState<'bot' | 'upload'>(bot.avatar ? 'upload' : 'bot')
   const [poke, setPoke] = useState(0)
+  const [syncingMuse, setSyncingMuse] = useState(false)
+  const [museSyncHint, setMuseSyncHint] = useState<string>()
+  const [avatarError, setAvatarError] = useState<string>()
   const fileRef = useRef<HTMLInputElement>(null)
+  const selectionId = useRef(0)
+  const canSyncMuseIdentity = bot.platformId === 'meta-muse' && Boolean(getBridge()?.muse?.syncIdentity)
+
+  useLayoutEffect(() => {
+    setAvatarError(undefined)
+    setMuseSyncHint(undefined)
+    setSyncingMuse(false)
+    return () => { selectionId.current++ }
+  }, [open, bot.id, bot.activeAccountId])
+
+  const invalidateSelection = () => {
+    selectionId.current++
+    setAvatarError(undefined)
+    setMuseSyncHint(undefined)
+    setSyncingMuse(false)
+  }
+
+  const changeOpen = (next: boolean) => {
+    if (!next) invalidateSelection()
+    onOpenChange(next)
+  }
+
+  const pickFile = async (file: File) => {
+    if (!open) return
+    invalidateSelection()
+    const selection = selectionId.current
+    try {
+      const avatar = await avatarFromFile(file)
+      if (selectionId.current !== selection) return
+      setBotAvatar(bot.id, avatar)
+      changeOpen(false)
+    } catch (error) {
+      if (selectionId.current === selection) {
+        setAvatarError(t('Could not read image: {reason}', {
+          reason: error instanceof Error ? error.message : String(error)
+        }))
+      }
+    }
+  }
+
+  const handleImportMuseAvatar = async () => {
+    const muse = getBridge()?.muse
+    if (!open || !muse?.syncIdentity || !bot.activeAccountId) return
+    invalidateSelection()
+    const selection = selectionId.current
+    setSyncingMuse(true)
+    try {
+      const identity = await muse.syncIdentity(bot.activeAccountId)
+      if (selectionId.current !== selection) return
+      if (identity.avatarDataUrl) {
+        setBotAvatar(bot.id, identity.avatarDataUrl)
+        setTab('upload')
+      }
+      if (identity.displayName && /^(?:Meta Muse|Muse)(?:\s+\d+)?$/i.test(bot.name.trim())) {
+        renameBot(bot.id, `Muse · ${identity.displayName}`)
+      }
+      if (identity.avatarDataUrl) {
+        setMuseSyncHint(desktopCopy("已导入 Muse 虚拟形象{0}", "Imported Muse avatar{0}", [(identity.displayName ? `（${identity.displayName}）` : '')]))
+      } else if (identity.displayName) {
+        setMuseSyncHint(desktopCopy("已同步 Muse 角色名「{0}」（当前账号未设置自定义头像图片）", "Synced the Muse name “{0}”. This account has no custom avatar.", [(identity.displayName)]))
+      } else {
+        setMuseSyncHint(desktopCopy("当前 Muse 账号暂未配置自定义虚拟形象图片", "This Muse account has no custom avatar yet."))
+      }
+    } catch {
+      if (selectionId.current === selection) setMuseSyncHint(desktopCopy("无法读取 Muse 虚拟形象，请确认账号在线后重试", "Couldn’t load the Muse avatar. Make sure the account is online and try again."))
+    } finally {
+      if (selectionId.current === selection) setSyncingMuse(false)
+    }
+  }
 
   const currentShape = resolveBotShape(bot.id, bot.avatarShape)
   const currentColor = resolveBotColor(bot.id, bot.avatarColor)
   const isDark = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark'
 
   const selectShape = (shape: BotShape) => {
+    invalidateSelection()
     if (bot.avatar) setBotAvatar(bot.id, undefined)
     setBotCharacter(bot.id, { shape, color: bot.avatarColor ?? currentColor })
     setPoke((n) => n + 1)
   }
 
   const selectColor = (color: BotColorId) => {
+    invalidateSelection()
     if (bot.avatar) setBotAvatar(bot.id, undefined)
     setBotCharacter(bot.id, { shape: bot.avatarShape ?? currentShape, color })
     setPoke((n) => n + 1)
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} title={t('Bot appearance')} className="max-w-[360px]">
+    <Dialog open={open} onOpenChange={changeOpen} title={t('Bot appearance')} className="max-w-[360px]">
       <div className="mb-3 flex rounded-lg bg-hover p-0.5 text-[12px]" role="tablist">
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'bot'}
-          onClick={() => setTab('bot')}
+          onClick={() => {
+            invalidateSelection()
+            setTab('bot')
+          }}
           className={cn(
             'flex-1 rounded-md py-1 font-medium transition-colors',
             tab === 'bot' ? 'bg-surface text-ink shadow-soft' : 'text-ink-secondary hover:text-ink'
@@ -79,6 +162,22 @@ export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEdit
           {t('Photo')}
         </button>
       </div>
+
+      {canSyncMuseIdentity && (
+        <div className="mb-3 flex flex-col items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={syncingMuse}
+            onClick={() => void handleImportMuseAvatar()}
+            className="w-full justify-center"
+          >
+            <Sparkles className="size-3.5 text-accent-600" aria-hidden />
+            {syncingMuse ? desktopCopy("正在同步 Muse 虚拟形象…", "Syncing Muse avatar…") : desktopCopy("一键导入 Muse 虚拟形象", "Import Muse avatar")}
+          </Button>
+          {museSyncHint && <p className="text-center text-[11.5px] text-ink-secondary">{museSyncHint}</p>}
+        </div>
+      )}
 
       {tab === 'bot' ? (
         <div className="flex flex-col items-center gap-3">
@@ -162,15 +261,7 @@ export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEdit
             onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
-              if (file) {
-                void avatarFromFile(file).then(
-                  (avatar) => {
-                    setBotAvatar(bot.id, avatar)
-                    onOpenChange(false)
-                  },
-                  () => {}
-                )
-              }
+              if (file) void pickFile(file)
             }}
           />
           <div className="flex gap-2">
@@ -182,6 +273,7 @@ export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEdit
                 variant="secondary"
                 size="sm"
                 onClick={() => {
+                  invalidateSelection()
                   setBotAvatar(bot.id, undefined)
                   setTab('bot')
                 }}
@@ -192,6 +284,7 @@ export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEdit
           </div>
         </div>
       )}
+      {avatarError && <p className="mt-2 text-center text-[12px] text-status-error" role="alert">{avatarError}</p>}
     </Dialog>
   )
 }

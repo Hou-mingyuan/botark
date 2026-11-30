@@ -7,6 +7,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
     case hark = "hark"
     case hermes = "hermes"
     case antigravity = "antigravity"
+    case cue = "cue"
 
     public var id: String { rawValue }
 
@@ -18,6 +19,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hark: return "Hark"
         case .hermes: return "Hermes"
         case .antigravity: return "Antigravity"
+        case .cue: return "Cue (Manus)"
         }
     }
 
@@ -29,6 +31,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hark: return "Hark"
         case .hermes: return "Hermes"
         case .antigravity: return "Antigravity"
+        case .cue: return "Cue"
         }
     }
 
@@ -40,6 +43,7 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hark: return "PlatformHark"
         case .hermes: return "PlatformHermes"
         case .antigravity: return "PlatformAntigravity"
+        case .cue: return "PlatformCue"
         }
     }
 
@@ -54,27 +58,29 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .grok: return "https://grok.com"
         case .dot: return "https://chatgpt.com/dots"
         case .hark: return "https://app.hark.com"
+        case .cue: return "https://cue.im"
         case .hermes: return ""
         }
     }
 
     public var standaloneSubtitle: String {
         switch self {
-        case .antigravity: return "Google 云端 Agent"
-        case .metaMuse: return "Meta 个人智能体"
+        case .antigravity: return String(localized: "Google Cloud Agent")
+        case .metaMuse: return String(localized: "Meta Personal Agent")
         case .grok: return "xAI Grok"
         case .dot: return "OpenAI Dot"
-        case .hark: return "Hark 个人助手"
-        case .hermes: return "开源 SSE 网关"
+        case .hark: return String(localized: "Hark Personal Assistant")
+        case .cue: return String(localized: "Manus Cue Personal Agent")
+        case .hermes: return String(localized: "Open-Source SSE Gateway")
         }
     }
 
     public var standaloneTag: String {
-        self == .hermes ? "原生直连" : "独立登录"
+        self == .hermes ? String(localized: "Direct Connection") : String(localized: "Standalone Sign-In")
     }
 
     public static let pickerOrder: [PlatformId] = [
-        .antigravity, .metaMuse, .grok, .dot, .hark, .hermes
+        .antigravity, .metaMuse, .grok, .dot, .hark, .cue, .hermes
     ]
 }
 
@@ -91,11 +97,11 @@ public enum ConnectionStatus: String, Codable, Sendable {
 
     public var label: String {
         switch self {
-        case .online: return "在线"
-        case .busy: return "运行中"
-        case .attention: return "待审批"
-        case .offline: return "离线"
-        case .error: return "异常"
+        case .online: return String(localized: "Online")
+        case .busy: return String(localized: "Running")
+        case .attention: return String(localized: "Needs Approval")
+        case .offline: return String(localized: "Offline")
+        case .error: return String(localized: "Error")
         }
     }
 }
@@ -109,6 +115,16 @@ public struct SyncedGroup: Codable, Identifiable, Equatable, Sendable {
         self.id = id
         self.name = name
         self.collapsed = collapsed
+    }
+
+    static let standaloneDefault = SyncedGroup(id: "grp_standalone", name: "Personal Agents")
+
+    func displayName(in bundle: Bundle = .main) -> String {
+        // Older snapshots stored the default in the language active at creation.
+        // User-named groups, including names received from a desktop, are data.
+        guard id == Self.standaloneDefault.id,
+              name == Self.standaloneDefault.name || name == "个人智能体" else { return name }
+        return bundle.localizedString(forKey: Self.standaloneDefault.name, value: nil, table: nil)
     }
 }
 
@@ -209,6 +225,27 @@ public struct SyncedMediaPart: Codable, Equatable, Sendable {
     public let path: String
     public var name: String?
     public var mimeType: String?
+
+    public init(kind: String, path: String, name: String? = nil, mimeType: String? = nil) {
+        self.kind = kind
+        self.path = path
+        self.name = name
+        self.mimeType = mimeType
+    }
+}
+
+public struct MobileOutboundAttachment: Codable, Equatable, Sendable {
+    public let name: String
+    public let mimeType: String
+    public let dataUrl: String
+    public var size: Int?
+
+    public init(name: String, mimeType: String, dataUrl: String, size: Int? = nil) {
+        self.name = name
+        self.mimeType = mimeType
+        self.dataUrl = dataUrl
+        self.size = size
+    }
 }
 
 public struct SyncedMessage: Codable, Identifiable, Equatable, Sendable {
@@ -222,6 +259,11 @@ public struct SyncedMessage: Codable, Identifiable, Equatable, Sendable {
     public var error: String?
     public var tools: [SyncedToolCall]?
     public var media: [SyncedMediaPart]?
+    var isLocalRelayMessage = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, botId, accountId, role, text, createdAt, delivery, error, tools, media
+    }
 
     public var isUser: Bool { role == "user" }
 
@@ -303,6 +345,25 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
         messages: [:],
         approvals: [:]
     )
+
+    mutating func carryLocalRelayMessages(from current: WorkspaceSnapshot) {
+        for bot in bots {
+            guard let previous = current.bots.first(where: { $0.id == bot.id }),
+                  previous.activeAccountId == bot.activeAccountId,
+                  previous.activeSessionId == bot.activeSessionId else { continue }
+            let receivedIds = Set(messages[bot.id, default: []].map(\.id))
+            let pending = current.messages[bot.id, default: []].filter {
+                $0.isLocalRelayMessage && !receivedIds.contains($0.id)
+            }
+            if !pending.isEmpty { messages[bot.id, default: []].append(contentsOf: pending) }
+        }
+    }
+
+    var withoutLocalRelayMessages: WorkspaceSnapshot {
+        var result = self
+        result.messages = messages.mapValues { $0.filter { !$0.isLocalRelayMessage } }
+        return result
+    }
 }
 
 public struct DirectHermesCredential: Codable, Identifiable, Equatable, Sendable {
