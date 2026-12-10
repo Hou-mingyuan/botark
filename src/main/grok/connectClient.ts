@@ -64,6 +64,104 @@ export const GROK_CARD_ANSWER_KIND: Record<string, number> = {
   ESCALATE: 8
 }
 
+/** Grok Bot.app 0.78.5 `GrokBotAttachmentUploadMode` (`proto.cjs`). */
+export const GROK_BOT_ATTACHMENT_UPLOAD_MODE = {
+  UNSPECIFIED: 0,
+  USE_BOX: 1,
+  SINGLE_PUT: 2,
+  MULTIPART: 3,
+  REFUSED: 4
+} as const
+
+export type GrokBotAttachmentUploadMode =
+  (typeof GROK_BOT_ATTACHMENT_UPLOAD_MODE)[keyof typeof GROK_BOT_ATTACHMENT_UPLOAD_MODE]
+
+const ATTACHMENT_UPLOAD_MODE_BY_NAME: Record<string, GrokBotAttachmentUploadMode> = {
+  UNSPECIFIED: 0,
+  USE_BOX: 1,
+  SINGLE_PUT: 2,
+  MULTIPART: 3,
+  REFUSED: 4,
+  GROK_BOT_ATTACHMENT_UPLOAD_MODE_UNSPECIFIED: 0,
+  GROK_BOT_ATTACHMENT_UPLOAD_MODE_USE_BOX: 1,
+  GROK_BOT_ATTACHMENT_UPLOAD_MODE_SINGLE_PUT: 2,
+  GROK_BOT_ATTACHMENT_UPLOAD_MODE_MULTIPART: 3,
+  GROK_BOT_ATTACHMENT_UPLOAD_MODE_REFUSED: 4
+}
+
+/** Parse the wire value of `GrokBotAttachmentUploadMode` (numeric or JSON enum name). */
+export function parseAttachmentUploadMode(value: unknown): GrokBotAttachmentUploadMode | undefined {
+  if (typeof value === 'number') {
+    if (
+      Number.isInteger(value) &&
+      value >= GROK_BOT_ATTACHMENT_UPLOAD_MODE.UNSPECIFIED &&
+      value <= GROK_BOT_ATTACHMENT_UPLOAD_MODE.REFUSED
+    ) {
+      return value as GrokBotAttachmentUploadMode
+    }
+    return undefined
+  }
+  if (typeof value === 'string') {
+    return ATTACHMENT_UPLOAD_MODE_BY_NAME[value.trim()]
+  }
+  return undefined
+}
+
+/** Grok Bot.app 0.78.5 `GrokBotAttachmentUploadRefusal` (`proto.cjs`). */
+export const GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL = {
+  UNSPECIFIED: 0,
+  TOO_LARGE: 1,
+  AGENT_FULL: 2,
+  EXPIRED: 3,
+  INCOMPLETE: 4,
+  SIZE_MISMATCH: 5,
+  NOT_AN_IMAGE: 6,
+  TARGET_CHANGED: 7,
+  UNSUPPORTED_TYPE: 8
+} as const
+
+export type GrokBotAttachmentUploadRefusal =
+  (typeof GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL)[keyof typeof GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL]
+
+const ATTACHMENT_UPLOAD_REFUSAL_BY_NAME: Record<string, GrokBotAttachmentUploadRefusal> = {
+  UNSPECIFIED: 0,
+  TOO_LARGE: 1,
+  AGENT_FULL: 2,
+  EXPIRED: 3,
+  INCOMPLETE: 4,
+  SIZE_MISMATCH: 5,
+  NOT_AN_IMAGE: 6,
+  TARGET_CHANGED: 7,
+  UNSUPPORTED_TYPE: 8,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSPECIFIED: 0,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_TOO_LARGE: 1,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_AGENT_FULL: 2,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_EXPIRED: 3,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_INCOMPLETE: 4,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_SIZE_MISMATCH: 5,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_NOT_AN_IMAGE: 6,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_TARGET_CHANGED: 7,
+  GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSUPPORTED_TYPE: 8
+}
+
+/** Parse the wire value of `GrokBotAttachmentUploadRefusal` (numeric or JSON enum name). */
+export function parseAttachmentUploadRefusal(value: unknown): GrokBotAttachmentUploadRefusal | undefined {
+  if (typeof value === 'number') {
+    if (
+      Number.isInteger(value) &&
+      value >= GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL.UNSPECIFIED &&
+      value <= GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL.UNSUPPORTED_TYPE
+    ) {
+      return value as GrokBotAttachmentUploadRefusal
+    }
+    return undefined
+  }
+  if (typeof value === 'string') {
+    return ATTACHMENT_UPLOAD_REFUSAL_BY_NAME[value.trim()]
+  }
+  return undefined
+}
+
 export interface GrokMainAuthLike {
   accessToken: string
   teamId?: string
@@ -217,11 +315,14 @@ export function sandUserAgent(
   return `Mozilla/5.0 ${osUa} AppleWebKit/537.36 (KHTML, like Gecko) Sand/${clientVersion} Safari/537.36`
 }
 
-function defaultTimeZone(): string {
+/** Mirrors `sendableDeviceTimeZone` (`xV`) in `main-core.cjs`: undefined for invalid or UTC zones. */
+export function sendableDeviceTimeZone(tz?: string): string | undefined {
+  if (!tz || tz.length === 0) return undefined
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone
+    return resolved === 'UTC' ? undefined : tz
   } catch {
-    return 'UTC'
+    return undefined
   }
 }
 
@@ -233,20 +334,15 @@ export function buildGrokConnectHeaders(opts: GrokConnectClientOptions): Record<
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     'connect-protocol-version': '1',
-    accept: 'application/json',
-    'accept-language': 'en-US,en;q=0.9',
     authorization: `Bearer ${opts.auth.accessToken}`,
     'user-agent': sandUserAgent(clientOs, clientVersion),
     'x-cursor-client-type': 'sand',
     'x-cursor-client-version': clientVersion,
     'x-cursor-client-os': clientOs,
-    'x-cursor-client-arch': process.arch === 'x64' ? 'x64' : 'arm64',
-    'x-cursor-client-device-type': 'desktop',
     'x-ghost-mode': opts.ghostMode === true ? 'true' : 'false',
     'x-request-id': reqId,
-    'x-amzn-trace-id': `Root=${reqId}`,
-    'x-cursor-timezone': opts.timeZone || defaultTimeZone(),
-    'x-sand-box-namespace': opts.boxNamespace || 'prod'
+    'x-sand-box-namespace': opts.boxNamespace || 'prod',
+    'x-cursor-client-source': 'sand-desktop'
   }
   if (opts.auth.teamId) headers['x-cursor-team-id'] = String(opts.auth.teamId)
   const machineId = opts.auth.machineId?.trim()
@@ -318,7 +414,8 @@ export class GrokConnectClient {
     method: string,
     body: TReq,
     service: GrokServiceId = 'grokbot',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    extraHeaders?: Record<string, string>
   ): Promise<TRes> {
     const svcName = GROK_SERVICES[service] ?? GROK_SERVICE
     const url = `${this.baseUrl}/${svcName}/${method}`
@@ -339,7 +436,7 @@ export class GrokConnectClient {
         const deadline = AbortSignal.timeout(25_000)
         const res = await this.fetchImpl(url, {
           method: 'POST',
-          headers: buildGrokConnectHeaders(this.opts),
+          headers: { ...buildGrokConnectHeaders(this.opts), ...extraHeaders },
           body: JSON.stringify(body ?? {}),
           signal: signal ? AbortSignal.any([signal, deadline]) : deadline
         })
@@ -430,7 +527,13 @@ export class GrokConnectClient {
       source: GROK_MESSAGE_SOURCE.DESKTOP,
       send_source: GROK_SEND_SOURCE.CHAT,
       renders_mcp_elicitation_forms: true
-    }, 'grokbot', signal)
+    }, 'grokbot', signal, this.sendMessageTimezoneHeader())
+  }
+
+  /** `x-cursor-timezone` is only sent on SendGrokBotUserMessage, and only for a valid non-UTC zone (`main-app.cjs`). */
+  private sendMessageTimezoneHeader(): Record<string, string> | undefined {
+    const tz = sendableDeviceTimeZone(this.opts.timeZone)
+    return tz ? { 'x-cursor-timezone': tz } : undefined
   }
 
   getSendStatus(req: { agentId: string; messageId: string; sessionId?: string }, signal?: AbortSignal) {
@@ -478,20 +581,28 @@ export class GrokConnectClient {
       }, 'grokbot', signal
     )
 
-    const modeRaw = begin['mode']
+    const mode = parseAttachmentUploadMode(begin['mode'])
     const refusalRaw = begin['refusal']
+    // Fail safe: any present refusal other than UNSPECIFIED means refused. A
+    // value we cannot parse (a future 0.78.5+ refusal code) is also refused,
+    // never silently treated as accepted.
+    const refusalIsUnspecified =
+      refusalRaw == null ||
+      refusalRaw === 0 ||
+      refusalRaw === '0' ||
+      refusalRaw === '' ||
+      refusalRaw === 'UNSPECIFIED' ||
+      refusalRaw === 'GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSPECIFIED'
     const isRefused =
-      modeRaw === 4 ||
-      modeRaw === 'GROK_BOT_ATTACHMENT_UPLOAD_MODE_REFUSED' ||
-      (refusalRaw != null &&
-        refusalRaw !== 0 &&
-        refusalRaw !== 'GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSPECIFIED')
+      mode === GROK_BOT_ATTACHMENT_UPLOAD_MODE.REFUSED || !refusalIsUnspecified
     if (isRefused) {
-      throw new Error(`Grok attachment upload refused: ${String(refusalRaw || modeRaw)}`)
+      throw new Error(
+        `Grok attachment upload refused: ${String(begin['refusal'] ?? begin['mode'] ?? '')}`
+      )
     }
 
-    // Fallback when server directs upload to agent file store (`USE_BOX` = 1)
-    if (modeRaw === 1 || modeRaw === 'GROK_BOT_ATTACHMENT_UPLOAD_MODE_USE_BOX') {
+    // Fallback when server directs upload to agent file store (`USE_BOX`)
+    if (mode === GROK_BOT_ATTACHMENT_UPLOAD_MODE.USE_BOX) {
       const boxFile = await this.uploadAgentFile({
         agentId: req.agentId,
         fileName: req.fileName,
@@ -511,114 +622,137 @@ export class GrokConnectClient {
       throw new Error('BeginGrokBotAttachmentUpload returned no upload_token')
     }
 
-    const putTarget = (begin['put'] ?? null) as
-      | { url?: string; headers?: Record<string, string> }
-      | null
-    const isMultipart =
-      modeRaw === 3 || modeRaw === 'GROK_BOT_ATTACHMENT_UPLOAD_MODE_MULTIPART'
+    // Best-effort server-side cleanup when the upload is cancelled, times out, or fails.
+    let didAbort = false
+    const abortUpload = (): void => {
+      if (didAbort) return
+      didAbort = true
+      void this.abortAttachmentUpload(uploadToken).catch(() => undefined)
+    }
+    signal?.addEventListener('abort', abortUpload, { once: true })
 
-    if (isMultipart) {
-      const partSize = Math.max(
-        1024 * 1024,
-        Number(begin['partSizeBytes'] ?? begin['part_size_bytes'] ?? 5 * 1024 * 1024)
-      )
-      const partChecksums: Array<{ part_number: number; checksum_sha256: string }> = []
-      for (let offset = 0, partNum = 1; offset < req.bytes.byteLength; offset += partSize, partNum++) {
-        const slice = req.bytes.subarray(offset, Math.min(offset + partSize, req.bytes.byteLength))
-        const sumB64 = createHash('sha256').update(slice).digest('base64')
-        partChecksums.push({ part_number: partNum, checksum_sha256: sumB64 })
-      }
-      const presigned = await this.unary<Record<string, unknown>, Record<string, unknown>>(
-        'PresignGrokBotAttachmentUploadParts',
-        {
-          upload_token: uploadToken,
-          parts: partChecksums
-        }, 'grokbot', signal
-      )
-      const parts = Array.isArray(presigned['parts'])
-        ? (presigned['parts'] as Array<Record<string, unknown>>)
-        : []
-      await mapWithConcurrency(parts, GROK_MULTIPART_PUT_CONCURRENCY, async (p) => {
-        const partNumber = Number(p['partNumber'] ?? p['part_number'] ?? 1)
-        const offset = Number(
-          p['offsetBytes'] ?? p['offset_bytes'] ?? (partNumber - 1) * partSize
+    try {
+      const putTarget = (begin['put'] ?? null) as
+        | { url?: string; headers?: Record<string, string> }
+        | null
+      const isMultipart = mode === GROK_BOT_ATTACHMENT_UPLOAD_MODE.MULTIPART
+
+      if (isMultipart) {
+        const partSize = Math.max(
+          1024 * 1024,
+          Number(begin['partSizeBytes'] ?? begin['part_size_bytes'] ?? 5 * 1024 * 1024)
         )
-        const size = Number(
-          p['sizeBytes'] ??
-            p['size_bytes'] ??
-            Math.min(partSize, req.bytes.byteLength - offset)
-        )
-        const target = (p['target'] ?? {}) as { url?: string; headers?: Record<string, string> }
-        if (!target.url) throw new Error(`Missing presigned URL for part ${partNumber}`)
-        const putRes = await this.fetchImpl(target.url, {
-          method: 'PUT',
-          headers: { ...(target.headers ?? {}) },
-          body: req.bytes.subarray(offset, offset + size),
-          signal
-        })
-        if (!putRes.ok) {
-          throw new Error(`Attachment multipart PUT failed (${putRes.status})`)
+        const partChecksums: Array<{ part_number: number; checksum_sha256: string }> = []
+        for (let offset = 0, partNum = 1; offset < req.bytes.byteLength; offset += partSize, partNum++) {
+          const slice = req.bytes.subarray(offset, Math.min(offset + partSize, req.bytes.byteLength))
+          const sumB64 = createHash('sha256').update(slice).digest('base64')
+          partChecksums.push({ part_number: partNum, checksum_sha256: sumB64 })
         }
-      }, signal)
-    } else {
-      let target = putTarget
-      if (!target?.url) {
-        const sumB64 = createHash('sha256').update(req.bytes).digest('base64')
         const presigned = await this.unary<Record<string, unknown>, Record<string, unknown>>(
           'PresignGrokBotAttachmentUploadParts',
           {
             upload_token: uploadToken,
-            parts: [{ part_number: 1, checksum_sha256: sumB64 }]
+            parts: partChecksums
           }, 'grokbot', signal
         )
-        target = (presigned['put'] ??
-          (Array.isArray(presigned['parts'])
-            ? (presigned['parts'][0] as Record<string, unknown> | undefined)?.['target']
-            : undefined)) as { url?: string; headers?: Record<string, string> } | null
+        const parts = Array.isArray(presigned['parts'])
+          ? (presigned['parts'] as Array<Record<string, unknown>>)
+          : []
+        await mapWithConcurrency(parts, GROK_MULTIPART_PUT_CONCURRENCY, async (p) => {
+          const partNumber = Number(p['partNumber'] ?? p['part_number'] ?? 1)
+          const offset = Number(
+            p['offsetBytes'] ?? p['offset_bytes'] ?? (partNumber - 1) * partSize
+          )
+          const size = Number(
+            p['sizeBytes'] ??
+              p['size_bytes'] ??
+              Math.min(partSize, req.bytes.byteLength - offset)
+          )
+          const target = (p['target'] ?? {}) as { url?: string; headers?: Record<string, string> }
+          if (!target.url) throw new Error(`Missing presigned URL for part ${partNumber}`)
+          const putRes = await this.fetchImpl(target.url, {
+            method: 'PUT',
+            headers: { ...(target.headers ?? {}) },
+            body: req.bytes.subarray(offset, offset + size),
+            signal
+          })
+          if (!putRes.ok) {
+            throw new Error(`Attachment multipart PUT failed (${putRes.status})`)
+          }
+        }, signal)
+      } else {
+        let target = putTarget
+        if (!target?.url) {
+          const sumB64 = createHash('sha256').update(req.bytes).digest('base64')
+          const presigned = await this.unary<Record<string, unknown>, Record<string, unknown>>(
+            'PresignGrokBotAttachmentUploadParts',
+            {
+              upload_token: uploadToken,
+              parts: [{ part_number: 1, checksum_sha256: sumB64 }]
+            }, 'grokbot', signal
+          )
+          target = (presigned['put'] ??
+            (Array.isArray(presigned['parts'])
+              ? (presigned['parts'][0] as Record<string, unknown> | undefined)?.['target']
+              : undefined)) as { url?: string; headers?: Record<string, string> } | null
+        }
+        if (!target?.url) throw new Error('Missing presigned PUT URL for attachment upload')
+        const headers: Record<string, string> = { ...(target.headers ?? {}) }
+        if (
+          req.mimeType &&
+          !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')
+        ) {
+          headers['content-type'] = req.mimeType
+        }
+        const putRes = await this.fetchImpl(target.url, {
+          method: 'PUT',
+          headers,
+          body: req.bytes,
+          signal
+        })
+        if (!putRes.ok) {
+          throw new Error(`Attachment PUT failed (${putRes.status})`)
+        }
       }
-      if (!target?.url) throw new Error('Missing presigned PUT URL for attachment upload')
-      const headers: Record<string, string> = { ...(target.headers ?? {}) }
-      if (
-        req.mimeType &&
-        !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')
-      ) {
-        headers['content-type'] = req.mimeType
-      }
-      const putRes = await this.fetchImpl(target.url, {
-        method: 'PUT',
-        headers,
-        body: req.bytes,
-        signal
-      })
-      if (!putRes.ok) {
-        throw new Error(`Attachment PUT failed (${putRes.status})`)
-      }
-    }
 
-    const done = await this.unary<Record<string, unknown>, Record<string, unknown>>(
-      'CompleteGrokBotAttachmentUpload',
-      { upload_token: uploadToken }, 'grokbot', signal
-    )
-    const doneRefusal = done['refusal']
-    if (
-      doneRefusal != null &&
-      doneRefusal !== 0 &&
-      doneRefusal !== 'GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSPECIFIED'
-    ) {
-      throw new Error(`CompleteGrokBotAttachmentUpload refused: ${String(doneRefusal)}`)
-    }
-    const alias = String(done['alias'] ?? '')
-    if (!alias) throw new Error('CompleteGrokBotAttachmentUpload returned empty alias')
-    return {
-      alias,
-      fileName: String(done['fileName'] ?? done['file_name'] ?? req.fileName),
-      sizeBytes: Number(done['sizeBytes'] ?? done['size_bytes'] ?? req.bytes.byteLength),
-      contentType: String(
-        done['contentType'] ?? done['content_type'] ?? req.mimeType ?? 'application/octet-stream'
+      const done = await this.unary<Record<string, unknown>, Record<string, unknown>>(
+        'CompleteGrokBotAttachmentUpload',
+        { upload_token: uploadToken }, 'grokbot', signal
       )
+      const doneRefusal = done['refusal']
+      if (
+        doneRefusal != null &&
+        doneRefusal !== 0 &&
+        doneRefusal !== 'GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_UNSPECIFIED'
+      ) {
+        throw new Error(`CompleteGrokBotAttachmentUpload refused: ${String(doneRefusal)}`)
+      }
+      const alias = String(done['alias'] ?? '')
+      if (!alias) throw new Error('CompleteGrokBotAttachmentUpload returned empty alias')
+      return {
+        alias,
+        fileName: String(done['fileName'] ?? done['file_name'] ?? req.fileName),
+        sizeBytes: Number(done['sizeBytes'] ?? done['size_bytes'] ?? req.bytes.byteLength),
+        contentType: String(
+          done['contentType'] ?? done['content_type'] ?? req.mimeType ?? 'application/octet-stream'
+        )
+      }
+    } catch (err) {
+      abortUpload()
+      throw err
+    } finally {
+      signal?.removeEventListener('abort', abortUpload)
     }
   }
 
+  abortAttachmentUpload(uploadToken: string, signal?: AbortSignal) {
+    return this.unary<Record<string, unknown>, Record<string, unknown>>(
+      'AbortGrokBotAttachmentUpload',
+      { upload_token: uploadToken },
+      'grokbot',
+      signal
+    )
+  }
   async uploadAgentFile(req: {
     agentId: string
     fileName: string

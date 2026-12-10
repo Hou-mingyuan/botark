@@ -359,7 +359,7 @@ Host capabilities 缓存示例：
 1. **真实请求头与双轨鉴权**：
    - 应用 bundle 版本为 **`0.79.3`**，其内置 sand 客户端协议版本为 **`1.1.0`**（`GROK_SAND_CLIENT_VERSION`）。
    - 真实 `User-Agent`: `Mozilla/5.0 ... AppleWebKit/537.36 (KHTML, like Gecko) Sand/1.1.0 Safari/537.36`（无 `Chrome/` / `Electron/` 伪装，无 `sec-fetch-*`）。
-   - 必带请求头：`x-cursor-client-type: "sand"`、`x-cursor-client-version: "1.1.0"`、`x-sand-box-namespace: "prod"`、`x-cursor-checksum`、`x-cursor-timezone`、`x-request-id`、`x-ghost-mode`。
+   - 必带请求头：`x-cursor-client-type: "sand"`、`x-cursor-client-version: "1.1.0"`、`x-sand-box-namespace: "prod"`、`x-cursor-checksum`、`x-request-id`、`x-ghost-mode`。`x-cursor-timezone` 仅在 `SendGrokBotUserMessage` 且设备时区为有效非 UTC 时区时携带（对应 `main-core.cjs` 的 `sendableDeviceTimeZone`/`xV`）。
    - 支持 WorkOS Sand PKCE 轮询（`/auth/poll` + `/oauth/token`）、**xAI Identity OAuth2**（`xaiAccessToken` + `${xaiIssuer}/oauth2/token`）以及 **API Key 兑换**（`POST /auth/exchange_user_api_key`）。
    - 全链路走单账号 `proxyFetch`，Bearer Token 严格隔离在 Electron 主进程 `safeStorage`，不再向 Renderer 暴露；常驻流与 unary RPC 在 401 时均会去重刷新 access token。
 2. **账号级常驻 `WatchGrokBotTranscripts` 多路复用流（12 种帧）**：
@@ -376,6 +376,7 @@ Host capabilities 缓存示例：
    - 发消息等待回复（`watchUntilReply`）：当目标 `(agentId, sessionId)` 已被账号级常驻流覆盖时，直接通过 `subscribeFrames` 复用该流的帧事件，不再为每次发送额外打开单 Agent 流或每 4 秒轮询历史；仅当会话未被常驻流覆盖（如临时房间会话）或常驻流断开时才回退到独立流 / 历史补拉。
 3. **三段式多模态附件上传与预签名读取**：
    - 上传：`BeginGrokBotAttachmentUpload`（支持 `SINGLE_PUT` 与 `MULTIPART`）→ `PresignGrokBotAttachmentUploadParts` + PUT（多分片以有界并发 3 上传）→ `CompleteGrokBotAttachmentUpload` 返回 `alias` 填入 `SendGrokBotUserMessage.attachment_paths`。
+   - 上传模式枚举：`USE_BOX=1`、`SINGLE_PUT=2`、`MULTIPART=3`、`REFUSED=4`，客户端按枚举（数字或名称均可）分支；取消/超时/失败时调用 `AbortGrokBotAttachmentUpload`。应用实际通过预签名 PUT 上传（见 `uploadAttachment`）。
    - 读取：`ResolveGrokBotAttachmentReads` 预签名 URL 账号级缓存（流式气泡、历史水合与附件下载共用，提前 30 秒续签；下载遇 401/403 时强制刷新重试一次）+ 主进程代理下载；右侧文件库支持 `BeginGrokBotAgentFileUpload` / `FinishGrokBotAgentFileUpload` 以及 `AgentStoreService.ReadAgentStoreFile` 分屏画布预览。
 4. **统一交互卡片 `GrokBotMessagingCard` + Widget + 四类审批**：
    - 支持 `0.79.3` 新增的 `GetGrokBotMessagingCard` / **`AnswerGrokBotMessagingCard`**（覆盖 `APPROVAL / CHOICE / FORM / PAGE / PAYMENT`），以及 `RespondGrokBotWidget`、`SubmitGrokBotUserForm`、`SubmitGrokBotSecret`、`ResolveGrokBotAutoReviewApproval`、`ResolveGrokBotLocalToolPermission`、`ResolveGrokBotConnectorGrant`、`ResolveGrokBotVirtualCardApproval`、`ReactToGrokBotMessage`、`SearchGrokBotTranscripts`。
