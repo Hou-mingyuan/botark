@@ -23,9 +23,10 @@ import {
 } from './delivery'
 import { createShardedWorkspaceStorage } from './workspaceStorage'
 import {
-  antigravityHistory, cueHistory, dotHistory, dsBotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages,
-  mergeIncomingReply, mergeReplyDelta, museHistory, sameChatMessage
+  antigravityHistory, cueHistory, dotHistory, dsBotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages, orcaHistory,
+  mergeIncomingReply, mergeReplyDelta, museHistory, reconcileOrcaHistory, sameChatMessage
 } from './historyNormalizers'
+import { historyRefreshCoordinator, historyScopeKey, type HistoryRefreshReason } from './historyRefresh'
 import { cancelPlatformTurn } from './platformCancel'
 import { markStalledReply, replyWatchdog } from './replyWatchdog'
 
@@ -148,6 +149,7 @@ export interface BotHubState {
     | 'antigravity-accounts'
     | 'cue-accounts'
     | 'ds-bot-accounts'
+    | 'orca-accounts'
     | 'mcp-hub'
     | 'dispatch-mcp'
     | 'mobile-sync'
@@ -202,6 +204,7 @@ export interface BotHubState {
       | 'antigravity-accounts'
       | 'cue-accounts'
       | 'ds-bot-accounts'
+      | 'orca-accounts'
       | 'mcp-hub'
       | 'dispatch-mcp'
       | 'mobile-sync'
@@ -298,6 +301,10 @@ export interface BotHubState {
   ) => Promise<number>
   /** Hydrate full Cue session history (older turns + latest messages) for a Cue bot. */
   hydrateCueBotHistory: (botId: string) => Promise<number>
+  /** Hydrate an Orca bot's Home-chat history so outside messages sync in. */
+  hydrateOrcaBotHistory: (botId: string) => Promise<number>
+  /** Pull the latest remote transcript for a bot without disturbing in-flight sends or session switches. */
+  refreshBotHistory: (botId: string, opts?: { reason?: HistoryRefreshReason }) => Promise<void>
   /** Inject Grok accessToken (or mark main-captured PKCE session active) in adapter. */
   setGrokAccessToken: (
     accountId: string,
@@ -491,6 +498,8 @@ export const useBotStore = create<BotHubState>()(
   }
 
   const commitHistory = (bot: Bot, selection: symbol, before: ChatMessage[], history: ChatMessage[]) => {
+    if (!isCurrentSession(bot, selection)) return
+    historyRefreshCoordinator.markHydrated(bot)
     set((state) => {
       if (!isCurrentSession(bot, selection)) return state
       const transition = transcriptTransitions.get(bot.id)
@@ -549,6 +558,7 @@ export const useBotStore = create<BotHubState>()(
     if (typeof id !== 'string' || !id.trim()) throw new Error('Hark returned no conversation ID')
     if (sessionId && sessionId !== id) throw new Error('Hark returned a different conversation')
     const history = harkHistory(result.data, bot.id, accountId)
+    historyRefreshCoordinator.markHydrated({ ...bot, activeSessionId: id })
     set((state) => {
       if (!isCurrent()) return state
       const switched = Boolean(bot.activeSessionId && bot.activeSessionId !== id)
@@ -609,11 +619,12 @@ export const useBotStore = create<BotHubState>()(
               : platformId === 'hermes' ? bridge?.hermes
               : platformId === 'antigravity' ? bridge?.antigravity
               : platformId === 'cue' ? bridge?.cue
-              : platformId === 'ds-bot' ? bridge?.dsBot : undefined
+              : platformId === 'ds-bot' ? bridge?.dsBot
+              : platformId === 'orca' ? bridge?.orca : undefined
             await platformBridge?.clearAuth?.(accountId)
           } finally {
             if (platformId === 'grok') (adapter as { clearAuth?: (id: string) => void })?.clearAuth?.(accountId)
-            if (platformId !== 'hermes' && platformId !== 'ds-bot') {
+            if (platformId !== 'hermes' && platformId !== 'ds-bot' && platformId !== 'orca') {
               await bridge?.webViews?.clearPartition?.(accountId)
             }
           }
@@ -668,13 +679,225 @@ export const useBotStore = create<BotHubState>()(
           messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before) }
         }))
       }
+      if (isCurrentSession(bot, selection)) historyRefreshCoordinator.markHydrated(bot)
       return hydrated.length
     } finally {
       if (cueHistoryRequests.get(key) === selection) cueHistoryRequests.delete(key)
     }
   }
 
+  const orcaHistoryRequests = new Set<string>()
+
+  /**
+   * Pull an Orca bot's Home-chat transcript (`agent read` in main) and merge
+   * it in, so messages sent from the Orca app sync without a BotArk send.
+   * Guarded against overlap and against running while a send for this bot
+   * is in flight (typing), which could race the reply read-back.
+   */
+  const hydrateOrcaHistoryForBot = async (accountId: string, bot: Bot): Promise<number> => {
+    const bridge = electronBridge()
+    if (!bridge?.orca?.rpc || accountId !== bot.activeAccountId || bot.platformId !== 'orca') return 0
+    if (get().typing[bot.id]) return 0
+    const key = JSON.stringify([bot.id, accountId])
+    if (orcaHistoryRequests.has(key)) return 0
+    orcaHistoryRequests.add(key)
+    const selection = sessionSelections.get(bot.id)
+    const accountIsCurrent = watchAccount(accountId)
+    const before = get().messages[bot.id] ?? []
+    try {
+      const res = await bridge.orca.rpc({ accountId, op: 'getHistory' }).catch(() => null)
+      if (!res?.ok || !res.data || typeof res.data !== 'object') return 0
+      if (!accountIsCurrent() || !isCurrentSession(bot, selection)) return 0
+      const data = res.data as { sessionId?: unknown; messages?: unknown }
+      const resolvedSessionId = trimStr(data.sessionId) || undefined
+      const hydrated = orcaHistory(data, bot.id, accountId)
+      if (!hydrated) return 0
+      if (hydrated.length > 0 || (resolvedSessionId && resolvedSessionId !== bot.activeSessionId)) {
+        historyRefreshCoordinator.markHydrated(
+          resolvedSessionId ? { ...bot, activeSessionId: resolvedSessionId } : bot
+        )
+        set((s) => {
+          const existing = s.messages[bot.id] ?? []
+          const reconciled = reconcileOrcaHistory(hydrated, existing, accountId, resolvedSessionId)
+          const hydratedIds = new Set(reconciled.map((m) => m.id))
+          const existingIds = new Set(existing.map((m) => m.id))
+          // Local copies of turns now present in history (sent from BotArk
+          // with random local ids) would duplicate: match them in order to
+          // newly seen remote occurrences, adopting the real local send time
+          // and clearing any premature no-reply flag, while keeping
+          // in-flight/failed locals untouched.
+          const remoteQueues = new Map<string, number[]>()
+          reconciled.forEach((m, idx) => {
+            if (existingIds.has(m.id)) return
+            const k = `${m.role}:${m.text.trim()}`
+            const queue = remoteQueues.get(k)
+            if (queue) queue.push(idx)
+            else remoteQueues.set(k, [idx])
+          })
+          const adoptedCreatedAt = new Map<number, number>()
+          const dedupedExisting = existing.filter((m) => {
+            if (m.accountId !== accountId || hydratedIds.has(m.id) || m.id.startsWith('orca_')) return true
+            if (m.delivery === 'sending' || m.delivery === 'accepted' || m.delivery === 'failed') return true
+            const k = `${m.role}:${m.text.trim()}`
+            const remoteIdx = remoteQueues.get(k)?.shift()
+            if (remoteIdx === undefined) return true
+            adoptedCreatedAt.set(remoteIdx, m.createdAt)
+            return false
+          })
+          const adjusted = reconciled.map((m, idx) => {
+            const adopted = adoptedCreatedAt.get(idx)
+            if (adopted === undefined) return m
+            return m.role === 'user'
+              ? { ...m, createdAt: adopted, delivery: 'sent' as const, error: undefined }
+              : { ...m, createdAt: adopted }
+          })
+          return {
+            ...(resolvedSessionId && resolvedSessionId !== bot.activeSessionId
+              ? { bots: s.bots.map((b) => b.id === bot.id ? { ...b, activeSessionId: resolvedSessionId } : b) }
+              : {}),
+            accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error']),
+            messages: {
+              ...s.messages,
+              [bot.id]: mergeHydratedMessages(dedupedExisting, adjusted, before)
+            }
+          }
+        })
+      }
+      return hydrated.length
+    } finally {
+      orcaHistoryRequests.delete(key)
+    }
+  }
+
+  const loadBotHistory = async (bot: Bot): Promise<void> => {
+    const bridge = electronBridge()
+    const accountId = bot.activeAccountId
+    if (!bridge || !accountId) return
+    const selection = sessionSelections.get(bot.id)
+    const accountIsCurrent = watchAccount(accountId)
+    const isCurrent = () => accountIsCurrent() && isCurrentSession(bot, selection)
+    await historyRefreshCoordinator.run(historyScopeKey(bot), selection, async () => {
+      if (!isCurrent()) return
+      const before = get().messages[bot.id] ?? []
+      const applyHydrated = (hydrated: ChatMessage[] | undefined) => {
+        if (!hydrated || !isCurrent()) return
+        historyRefreshCoordinator.markHydrated(bot)
+        set((s) => {
+          if (!isCurrent()) return s
+          return {
+            messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before) },
+            accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error'])
+          }
+        })
+      }
+      const applyAgentHistory = (hydrated: ChatMessage[] | undefined, agentId: string) => {
+        if (!hydrated || !isCurrent()) return
+        historyRefreshCoordinator.markHydrated(bot)
+        set((s) => ({
+          accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error']),
+          messages: {
+            ...s.messages,
+            [bot.id]: hydrated.length === 0
+              ? (s.messages[bot.id] ?? []).filter((m) => !m.agentId || m.agentId === agentId)
+              : mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before)
+          }
+        }))
+      }
+      try {
+        switch (bot.platformId) {
+          case 'grok': {
+            const agentId = bot.selectedAgentId?.trim()
+            if (!agentId || !bridge.grok?.rpc) return
+            const res = await bridge.grok.rpc({
+              accountId,
+              op: 'listTranscriptEntries',
+              agentId,
+              sessionId: bot.activeSessionId ?? '',
+              limit: 60
+            })
+            if (res?.ok) applyAgentHistory(grokHistory(res.data, bot.id, accountId, agentId), agentId)
+            return
+          }
+          case 'ds-bot': {
+            const agentId = bot.selectedAgentId?.trim()
+            if (!agentId || !bridge.dsBot?.rpc) return
+            const res = await bridge.dsBot.rpc({ accountId, op: 'getHistory', agentId })
+            if (res?.ok) applyAgentHistory(dsBotHistory(res.data, bot.id, accountId, agentId), agentId)
+            return
+          }
+          case 'cue':
+            await hydrateCueHistoryForBot(accountId, bot)
+            return
+          case 'orca':
+            if (!bridge.orca?.rpc) return
+            await hydrateOrcaHistoryForBot(accountId, bot)
+            return
+          case 'dot': {
+            if (!bridge.dot?.rpc) return
+            const res = await bridge.dot.rpc({ accountId, op: 'listRoomMessages', limit: 32 })
+            if (!isCurrent() || !res?.ok || !res.data || typeof res.data !== 'object') return
+            const d = res.data as { roomId?: string; messages?: unknown }
+            const hydrated = dotHistory(d.messages, bot.id, accountId)
+            historyRefreshCoordinator.markHydrated(bot)
+            if (d.roomId && d.roomId !== bot.activeSessionId) {
+              patchBot(bot.id, () => ({ activeSessionId: d.roomId! }))
+            }
+            if (hydrated.length > 0) {
+              set((s) => ({
+                messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before) }
+              }))
+            }
+            return
+          }
+          case 'meta-muse': {
+            if (!bot.activeSessionId || !bridge.muse?.loadSessionHistory) return
+            const rows = await bridge.muse.loadSessionHistory(accountId, bot.activeSessionId)
+            applyHydrated(museHistory(rows, bot.id, accountId))
+            return
+          }
+          case 'hark': {
+            if (!bridge.hark?.rpc || pendingHarkSelections.has(bot.id)) return
+            await loadHarkSession(bot, bot.activeSessionId, selection)
+            return
+          }
+          case 'gemini': {
+            if (!bot.activeSessionId || !bridge.gemini?.getHistory) return
+            const history = await bridge.gemini.getHistory(accountId, bot.activeSessionId)
+            const hydrated = history.map(({ thought, ...message }) => ({
+              ...message,
+              botId: bot.id,
+              accountId,
+              delivery: message.role === 'user' ? 'sent' as const : undefined,
+              tools: thoughtTools(message.id, thought)
+            }))
+            applyHydrated(hydrated)
+            return
+          }
+          case 'hermes': {
+            if (!bot.activeSessionId || !bridge.hermes?.rpc) return
+            const res = await bridge.hermes.rpc({ accountId, op: 'getSessionMessages', sessionId: bot.activeSessionId })
+            if (res?.ok) applyHydrated(hermesHistory(res.data, bot.id, accountId))
+            return
+          }
+          case 'antigravity': {
+            if (!bot.activeSessionId || !bridge.antigravity?.rpc) return
+            const res = await bridge.antigravity.rpc({
+              accountId,
+              action: 'getConversation',
+              conversationId: bot.activeSessionId
+            })
+            if (res?.ok) applyHydrated(antigravityHistory(res.data, bot.id, accountId))
+            return
+          }
+        }
+      } catch {
+        // Keep the cached transcript when an opportunistic refresh fails.
+      }
+    })
+  }
+
   const attempts = createDeliveryAttempts()
+  const orcaDeliveryAborts = new Map<string, Set<AbortController>>()
 
   /** Hand a stored user message to the bot's platform adapter. */
   const deliver = async (botId: string, messageId: string, retry = false) => {
@@ -693,7 +916,23 @@ export const useBotStore = create<BotHubState>()(
     const key = JSON.stringify([botId, messageId])
     const attempt = attempts.begin(key)
     if (!attempt) return
-    const finish = () => attempts.finish(key, attempt)
+    const abortController = bot.platformId === 'orca' ? new AbortController() : undefined
+    if (abortController) {
+      let controllers = orcaDeliveryAborts.get(botId)
+      if (!controllers) {
+        controllers = new Set()
+        orcaDeliveryAborts.set(botId, controllers)
+      }
+      controllers.add(abortController)
+    }
+    const finish = () => {
+      attempts.finish(key, attempt)
+      if (abortController) {
+        const controllers = orcaDeliveryAborts.get(botId)
+        controllers?.delete(abortController)
+        if (controllers?.size === 0) orcaDeliveryAborts.delete(botId)
+      }
+    }
     const accountIsCurrent = watchAccount(message.accountId)
     const isCurrent = () => attempts.isCurrent(key, attempt) && accountIsCurrent() &&
       get().messages[botId]?.some((m) => m.id === messageId && m.accountId === message.accountId)
@@ -733,6 +972,8 @@ export const useBotStore = create<BotHubState>()(
       if (!current || current.delivery === 'sent') return
       if (error instanceof SendTimeoutError) {
         updateMessage(botId, messageId, { delivery: 'no-reply', error: SEND_STILL_PENDING_TEXT })
+      } else if (abortController?.signal.aborted && error instanceof DOMException && error.name === 'AbortError') {
+        updateMessage(botId, messageId, deliveryAfterError(accepted, 'other', '已停止 Orca 运行'))
       } else if (error instanceof AdapterError && error.code === 'no-reply') {
         updateMessage(botId, messageId, deliveryAfterError(accepted, 'no-reply', error.message || NO_REPLY_TEXT))
       } else if (late && !accepted) {
@@ -759,7 +1000,8 @@ export const useBotStore = create<BotHubState>()(
           attachments: message.attachments,
           replyToId: message.replyToId,
           replyQuote: message.replyQuote,
-          onAccepted
+          onAccepted,
+          ...(abortController ? { signal: abortController.signal } : {})
         }),
         SEND_HARD_TIMEOUT_MS,
         (late) => {
@@ -909,8 +1151,11 @@ export const useBotStore = create<BotHubState>()(
         if (nextAcc && (nextAcc.status === 'offline' || nextAcc.status === 'error') && !nextAcc.pending) {
           void get().connectAccount(nextAcc.id)
         }
-        if (nextBot?.platformId === 'cue' && nextAcc && (nextAcc.status === 'online' || nextAcc.status === 'busy')) {
-          void hydrateCueHistoryForBot(nextAcc.id, nextBot)
+        if (nextBot && nextAcc && (nextAcc.status === 'online' || nextAcc.status === 'busy' || nextAcc.status === 'attention')) {
+          void get().refreshBotHistory(nextBot.id, { reason: 'select' })
+        }
+        if (nextBot?.platformId === 'orca' && nextAcc && (nextAcc.status === 'online' || nextAcc.status === 'busy' || nextAcc.status === 'attention')) {
+          void hydrateOrcaHistoryForBot(nextAcc.id, nextBot)
         }
       }
     },
@@ -1013,11 +1258,13 @@ export const useBotStore = create<BotHubState>()(
           webSessionTargetUrl: state.webSessionOpen ? null : state.webSessionTargetUrl
         }
       })
-      if (selectedBotId) {
+      if (wasOpen && selectedBotId) {
         const bot = get().bots.find((b) => b.id === selectedBotId)
         const acc = bot ? get().accounts[bot.activeAccountId] : undefined
-        if (wasOpen && acc && (acc.status === 'offline' || acc.status === 'error')) {
+        if (acc && (acc.status === 'offline' || acc.status === 'error')) {
           void get().connectAccount(acc.id)
+        } else if (bot && acc) {
+          void get().refreshBotHistory(bot.id, { reason: 'select' })
         }
       }
     },
@@ -1046,6 +1293,8 @@ export const useBotStore = create<BotHubState>()(
         const acc = bot ? get().accounts[bot.activeAccountId] : undefined
         if (acc && (acc.status === 'offline' || acc.status === 'error')) {
           void get().connectAccount(acc.id)
+        } else if (bot && acc) {
+          void get().refreshBotHistory(bot.id, { reason: 'select' })
         }
       }
     },
@@ -1242,6 +1491,7 @@ export const useBotStore = create<BotHubState>()(
         }
       })
       flushWorkspacePersistence()
+      historyRefreshCoordinator.forgetBot(botId)
       await Promise.all(cleanup)
       if (bot.platformId === 'gemini') {
         await Promise.all(orphaned.map((id) => electronBridge()?.gemini?.clearHistory(id)))
@@ -1319,6 +1569,7 @@ export const useBotStore = create<BotHubState>()(
         const targetBot = getEventBot(state.bots, incoming.accountId, incoming.conversationId, incoming.sessionId)
         if (!targetBot) return state
         const botId = targetBot.id
+        historyRefreshCoordinator.touchLive(botId)
         const list = state.messages[botId] ?? []
         const existingIdx = findMessageIndex(list, incoming.id, incoming.accountId)
         const prev = list[existingIdx]
@@ -1346,6 +1597,7 @@ export const useBotStore = create<BotHubState>()(
         const targetBot = getEventBot(state.bots, accountId, conversationId)
         if (!targetBot) return state
         const botId = targetBot.id
+        historyRefreshCoordinator.touchLive(botId)
         const list = state.messages[botId] ?? []
         const existingIdx = findMessageIndex(list, messageId, accountId)
         const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
@@ -1551,6 +1803,13 @@ export const useBotStore = create<BotHubState>()(
       const selection = sessionSelections.get(botId)
       get().finishReply(botId)
       setChatActionError(botId)
+      if (bot.platformId === 'orca') {
+        const controllers = orcaDeliveryAborts.get(botId)
+        if (controllers) {
+          orcaDeliveryAborts.delete(botId)
+          for (const controller of controllers) controller.abort()
+        }
+      }
       try {
         await cancelPlatformTurn(bot)
       } catch (error) {
@@ -1617,6 +1876,7 @@ export const useBotStore = create<BotHubState>()(
     applyHarkHistory: (botId, accountId, sessionId, messages) => set((s) => {
       const bot = s.bots.find((b) => b.id === botId)
       if (bot?.activeAccountId !== accountId || bot.activeSessionId !== sessionId) return s
+      historyRefreshCoordinator.markHydrated(bot)
       const hydrated = harkHistory({ messages }, botId, accountId)
       return {
         accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error']),
@@ -1671,6 +1931,7 @@ export const useBotStore = create<BotHubState>()(
       } else {
         // Selection is atomic with hydration. No pending or failed rows from the old session carry over.
         transcriptTransitions.delete(botId)
+        historyRefreshCoordinator.markHydrated({ ...bot, activeSessionId: sessionId })
         set((state) => ({ messages: { ...state.messages, [botId]: messages } }))
       }
     },
@@ -1818,11 +2079,11 @@ export const useBotStore = create<BotHubState>()(
         }
       })
       const acc = get().accounts[accountId]
-      if (acc && acc.status === 'offline') {
+      if (acc && (acc.status === 'offline' || acc.status === 'error')) {
         void get().connectAccount(accountId)
-      } else if (acc?.platformId === 'cue') {
+      } else if (acc) {
         const bot = get().bots.find((b) => b.id === botId && b.activeAccountId === accountId)
-        if (bot) void hydrateCueHistoryForBot(accountId, bot)
+        if (bot) void get().refreshBotHistory(bot.id, { reason: 'select' })
       }
     },
 
@@ -1831,7 +2092,7 @@ export const useBotStore = create<BotHubState>()(
       if (!trimmed) return
       const botBefore = get().bots.find((b) => b.id === botId)
       if (!botBefore) return
-      const selection = markSessionSelection(botId)
+      markSessionSelection(botId)
       const adapterBefore = adapterRegistry.get(botBefore.platformId)
       const grokAdapter = adapterBefore as
         | {
@@ -1872,57 +2133,8 @@ export const useBotStore = create<BotHubState>()(
         const bot = get().bots.find((b) => b.id === botId)
         if (!bot) return
         grokAdapter?.bindConversationAgent?.(botId, trimmed, bot.activeAccountId)
-        const bridge = electronBridge()
-        if (bot.platformId === 'grok' && bridge?.grok?.rpc) {
-          void bridge.grok
-            .rpc({
-              accountId: bot.activeAccountId,
-              op: 'listTranscriptEntries',
-              agentId: trimmed,
-              sessionId: bot.activeSessionId ?? '',
-              limit: 60
-            })
-            .then((res) => {
-              if (!isCurrentSession(bot, selection)) return
-              if (!res.ok) return
-              const hydrated = grokHistory(res.data, botId, bot.activeAccountId, trimmed)
-              if (!hydrated) return
-              set((s) => ({
-                accounts: applyAccountLive(s.accounts, bot.activeAccountId, 'online', ['offline', 'error']),
-                messages: {
-                  ...s.messages,
-                  [botId]: hydrated.length === 0
-                    ? (s.messages[botId] ?? []).filter((m) => !m.agentId || m.agentId === trimmed)
-                    : mergeHydratedMessages(s.messages[botId] ?? [], hydrated)
-                }
-              }))
-            })
-            .catch(() => undefined)
-        } else if (bot.platformId === 'cue' && bridge?.cue?.rpc) {
-          void hydrateCueHistoryForBot(bot.activeAccountId, bot)
-        } else if (bot.platformId === 'ds-bot' && bridge?.dsBot?.rpc) {
-          void bridge.dsBot
-            .rpc({
-              accountId: bot.activeAccountId,
-              op: 'getHistory',
-              agentId: trimmed
-            })
-            .then((res) => {
-              if (!isCurrentSession(bot, selection)) return
-              if (!res.ok) return
-              const hydrated = dsBotHistory(res.data, botId, bot.activeAccountId, trimmed)
-              if (!hydrated) return
-              set((s) => ({
-                accounts: applyAccountLive(s.accounts, bot.activeAccountId, 'online', ['offline', 'error']),
-                messages: {
-                  ...s.messages,
-                  [botId]: hydrated.length === 0
-                    ? (s.messages[botId] ?? []).filter((m) => !m.agentId || m.agentId === trimmed)
-                    : mergeHydratedMessages(s.messages[botId] ?? [], hydrated)
-                }
-              }))
-            })
-            .catch(() => undefined)
+        if (bot.platformId === 'grok' || bot.platformId === 'cue' || bot.platformId === 'ds-bot') {
+          void loadBotHistory(bot)
         }
       } catch {
         /* ignore */
@@ -1994,12 +2206,7 @@ export const useBotStore = create<BotHubState>()(
             })
             .catch(() => undefined)
           const bot = get().bots.find((b) => b.activeAccountId === accountId)
-          const selection = bot && sessionSelections.get(bot.id)
-          if (bot && (!selection || pendingHarkSelections.get(bot.id) !== selection)) {
-            void loadHarkSession(bot, bot.activeSessionId, selection).catch((error) => {
-              if (isCurrent()) patchAccount(accountId, { statusDetail: errorMessage(error) })
-            })
-          }
+          if (bot) void loadBotHistory(bot)
         } else if (account.platformId === 'gemini' && isLive) {
           const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
           await Promise.all(owners.map((bot) => get().switchGeminiSession(bot.id, bot.activeSessionId!)
@@ -2034,25 +2241,7 @@ export const useBotStore = create<BotHubState>()(
                 }
               })
               .catch(() => undefined)
-            void bridge.dot
-              .rpc({ accountId, op: 'listRoomMessages', limit: 32 })
-              .then((res) => {
-                if (!isCurrent() || !res.ok || !res.data || typeof res.data !== 'object') return
-                const d = res.data as { roomId?: string; messages?: unknown }
-                if (d.roomId) {
-                  patchBot(ownerBot.id, () => ({ activeSessionId: d.roomId }))
-                }
-                const hydrated = dotHistory(d.messages, ownerBot.id, accountId)
-                if (hydrated.length > 0) {
-                  set((s) => ({
-                    messages: {
-                      ...s.messages,
-                      [ownerBot.id]: mergeHydratedMessages(s.messages[ownerBot.id] ?? [], hydrated)
-                    }
-                  }))
-                }
-              })
-              .catch(() => undefined)
+            void loadBotHistory(ownerBot)
           }
         } else if (account.platformId === 'grok' && (status === 'online' || status === 'busy')) {
           const bridge = electronBridge()
@@ -2073,6 +2262,10 @@ export const useBotStore = create<BotHubState>()(
           await get().syncCueAccountBots(accountId)
         } else if (account.platformId === 'ds-bot' && (status === 'online' || status === 'busy')) {
           await get().syncDsBotAccountBots(accountId)
+        }
+        if (isLive && isCurrent()) {
+          const selected = get().bots.find((b) => b.id === get().selectedBotId && b.activeAccountId === accountId)
+          if (selected) void loadBotHistory(selected)
         }
       } catch (error) {
         if (isCurrent()) patchAccount(accountId, { status: 'error', statusDetail: errorMessage(error) })
@@ -3038,6 +3231,28 @@ export const useBotStore = create<BotHubState>()(
       return await hydrateCueHistoryForBot(bot.activeAccountId, bot)
     },
 
+    hydrateOrcaBotHistory: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      if (!bot || bot.platformId !== 'orca' || !bot.activeAccountId) return 0
+      return await hydrateOrcaHistoryForBot(bot.activeAccountId, bot)
+    },
+
+    refreshBotHistory: async (botId, opts) => {
+      const state = get()
+      const bot = state.bots.find((b) => b.id === botId)
+      if (!bot) return
+      const account = state.accounts[bot.activeAccountId]
+      if (!account) return
+      const reason = opts?.reason ?? 'manual'
+      if (account.status === 'offline' || account.status === 'error') {
+        if (reason === 'select' && !account.pending) void get().connectAccount(account.id)
+        return
+      }
+      if (reason !== 'manual' && account.pending && accountConnections.has(account.id)) return
+      if (!historyRefreshCoordinator.shouldRefresh(bot, reason, state.typing[bot.id] === true)) return
+      await loadBotHistory(bot)
+    },
+
     setGrokAccessToken: async (accountId, accessToken, accountSlot, machineId, refreshToken) => {
       const existingAcc = get().accounts[accountId]
       if (existingAcc && existingAcc.platformId !== 'grok') return
@@ -3133,6 +3348,7 @@ export const useBotStore = create<BotHubState>()(
         await bridge?.gemini?.clearAuth?.('*').catch(() => undefined)
         await bridge?.hermes?.clearAuth?.('*').catch(() => undefined)
         await bridge?.dsBot?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.orca?.clearAuth?.('*').catch(() => undefined)
         await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
         await bridge?.vault?.clearAll?.().catch(() => undefined)
         try {
@@ -3154,6 +3370,7 @@ export const useBotStore = create<BotHubState>()(
       sessionSelections.clear()
       pendingHarkSelections.clear()
       transcriptTransitions.clear()
+      historyRefreshCoordinator.clear()
       accountGenerations.clear()
       cueRosterGenerations.clear()
       workspaceGeneration = Symbol()

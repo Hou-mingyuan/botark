@@ -53,6 +53,7 @@ import {
   roomRecipient,
   splitMentionSegments,
   stripFinalPrefix,
+  supportsCollabRooms,
   type CollabRoom,
   type RoomMember,
   type RoomMessage,
@@ -63,6 +64,7 @@ import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
+  retryRoomBrief,
   roomSlackDestination,
   stopRoom,
   submitBrief,
@@ -111,7 +113,7 @@ function CreateRoom() {
   const isReadyStatus = (status?: string) =>
     status === 'online' || status === 'attention' || status === 'busy'
   const onlineBots = useMemo(
-    () => bots.filter((b) => isReadyStatus(accounts[b.activeAccountId]?.status)),
+    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId]?.status)),
     [bots, accounts]
   )
   const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
@@ -220,13 +222,14 @@ function CreateRoom() {
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {bots.map((b) => {
                   const acc = accounts[b.activeAccountId]
-                  const isOnline = isReadyStatus(acc?.status)
+                  const roomEligible = supportsCollabRooms(b.platformId)
+                  const isOnline = roomEligible && isReadyStatus(acc?.status)
                   const orderIndex = ids.indexOf(b.id)
                   const checked = orderIndex >= 0
-                  const maxReached = !checked && ids.length >= 6
+                  const maxReached = !roomEligible || (!checked && ids.length >= 6)
                   const platform = getPlatform(b.platformId)
                   const connectAndSelect = async () => {
-                    if (!b.activeAccountId || acc?.pending) return
+                    if (!roomEligible || !b.activeAccountId || acc?.pending) return
                     await connectAccount(b.activeAccountId)
                     const nextStatus = useBotStore.getState().accounts[b.activeAccountId]?.status
                     if (isReadyStatus(nextStatus)) {
@@ -286,6 +289,7 @@ function CreateRoom() {
                           <span className="truncate">
                             {platform.name}
                             {acc?.handle && acc.handle !== b.name ? ` · ${acc.handle}` : ''}
+                            {!roomEligible ? ` · ${desktopCopy('暂不支持群聊', '1-1 only')}` : ''}
                           </span>
                         </span>
                       </div>
@@ -919,6 +923,15 @@ export function RoomView({ id }: { id: string }) {
           <p role="alert" className="text-[12.5px] text-status-error">
             {desktopNotice(error)}
           </p>
+          {!speaker && room.brief.trim() && (
+            <button
+              type="button"
+              onClick={() => void retryRoomBrief(id)}
+              className="press rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              {desktopCopy("重试本轮", "Retry round")}
+            </button>
+          )}
           {!room.coordinatorId && room.mode === 'manual' &&
             room.members.map((m) => (
               <button
