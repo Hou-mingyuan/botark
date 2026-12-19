@@ -1,6 +1,7 @@
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
-import { BrowserWindow, Notification, session as electronSession, shell, type WebContents } from 'electron'
+import { BrowserWindow, Notification, dialog, session as electronSession, shell, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { MuseMainEvent, MuseSessionStatus, WebViewBounds } from '@shared/ipc'
 import {
@@ -10,9 +11,12 @@ import {
 import { getAppWindowIcon } from '../appIcon'
 import {
   attachGoogleOAuthWebContentsGuard,
+  buildChromeClientHints,
   buildGoogleFallbackBannerScript,
   buildGoogleFirefoxCompatUa,
+  chromeVersionFromUserAgent,
   GOOGLE_BLOCK_CHECK_SCRIPT,
+  inferPlatformFromUa,
   installGoogleOAuthHeaderGuard,
   isGoogleBlockedOrPasskeyText,
   setGoogleFirefoxCompatMode
@@ -42,14 +46,16 @@ import {
   type MuseOptionWidget
 } from '../muse-native'
 import {
-  fetchFsRawPreview,
-  downloadFsRawFile,
-  fetchHttpWorkspaceFile,
   MUSE_WORKSPACE_DOWNLOAD,
   type MuseWorkspaceFile,
   uploadWorkspaceFile,
   buildWorkspaceUploadPath
 } from '../muse-native/fs'
+import {
+  parseMuseArtifactRef,
+  resolveMuseArtifactFile,
+  sanitizeDownloadFilename
+} from '../muse-native/artifacts'
 import { applyProxyToPartition, releaseProxyPoolAccount } from './accountProxy'
 import { abortable } from '../muse-native/lifecycle'
 import type { SubscriptionHandle } from '../muse-native/gateway'
@@ -60,7 +66,13 @@ import {
   isAllowedMuseUrl,
   isMuseCheckpointUrl
 } from './museLoginHelpers'
-import { fetchInviteSummary, fetchSubscription } from '../muse-native/quota'
+import {
+  fetchInviteSummary,
+  fetchSubscription,
+  MuseQuotaError,
+  QUOTA_REQUEST_TIMEOUT_MS,
+  sanitizeMuseQuotaErrorText
+} from '../muse-native/quota'
 import {
   fetchInvite,
   redeemInviteCode,
@@ -83,10 +95,14 @@ import type {
   MuseHistoryMessageView,
   MuseIdentityView,
   MuseInviteSnapshot,
+  MuseQuotaErrorCode,
   MuseQuotaSnapshot,
   MuseSchedule,
   MuseSessionMutation,
-  MuseTaskRun
+  MuseTaskRun,
+  MuseWorkspaceDownloadRequest,
+  MuseWorkspaceDownloadResult,
+  MuseWorkspaceFileRequestOptions
 } from '@shared/ipc'
 import { driveEmailOtpLogin } from './museAutoLogin'
 import type { MuseAutoLoginRequest, MuseAutoLoginResult } from '@shared/museBatch'
@@ -94,7 +110,56 @@ import { applyMuseKeepAlive, MUSE_HEALTH_SCRIPT, museWakeScript } from './museKe
 
 const MUSE_ORIGIN = 'https://muse.ai'
 const QUOTA_POLL_MS = 60_000
+const QUOTA_INVITE_TIMEOUT_MS = 5_000
+const QUOTA_INVITE_GRACE_MS = 800
 const AUTH_CONFIRM_DELAY_MS = 400
+const RECENT_MUSE_CHUNKS_LIMIT = 48
+const MUSE_CHUNK_URL_RE = /^https:\/\/(?:[a-z0-9-]+\.)?muse\.ai\/_next\/static\/[^?#]+\.js(?:\?.*)?$/i
+
+const museChunkListeners = new WeakMap<Electron.Session, Set<(url: string) => void>>()
+
+function observeMusePartitionChunks(ses: Electron.Session, listener: (url: string) => void): () => void {
+  let listeners = museChunkListeners.get(ses)
+  if (!listeners) {
+    listeners = new Set()
+    museChunkListeners.set(ses, listeners)
+    const webRequest = ses.webRequest
+    if (webRequest && typeof webRequest.onCompleted === 'function') {
+      webRequest.onCompleted(
+        { urls: ['*://muse.ai/_next/static/*.js', '*://*.muse.ai/_next/static/*.js'] },
+        (details) => {
+          if (details.statusCode < 200 || details.statusCode >= 400) return
+          if (!MUSE_CHUNK_URL_RE.test(details.url)) return
+          for (const fn of listeners!) fn(details.url)
+        }
+      )
+    }
+  }
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+function mergeMuseFetchHeaders(initHeaders: RequestInit['headers'], additions: Record<string, string>): Record<string, string> {
+  const merged: Record<string, string> = {}
+  const seen = new Set<string>()
+  if (initHeaders) {
+    if (Array.isArray(initHeaders)) {
+      for (const [key, value] of initHeaders) {
+        merged[key] = value
+        seen.add(key.toLowerCase())
+      }
+    } else {
+      for (const [key, value] of Object.entries(initHeaders)) {
+        merged[key] = String(value)
+        seen.add(key.toLowerCase())
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(additions)) {
+    if (!seen.has(key.toLowerCase())) merged[key] = value
+  }
+  return merged
+}
 
 type MuseAuthCheckResult =
   | { verdict: 'ok'; viewerId?: string }
@@ -197,6 +262,9 @@ export class MuseSessionManager {
   )
   /** Accounts currently inside an active streamChat turn (watch listener defers to streamChat). */
   private readonly activeStreams = new Map<string, ChatTurn>()
+  private readonly recentChunks = new Map<string, string[]>()
+  private readonly chunkUnsubscribers = new Map<string, () => void>()
+  private readonly quotaSnapshots = new Map<string, MuseQuotaSnapshot>()
 
   constructor(
     private readonly window: BrowserWindow,
@@ -239,6 +307,12 @@ export class MuseSessionManager {
     const cleanUa = cleanMuseChromeUserAgent(typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '')
     if (typeof ses.setUserAgent === 'function' && ses.getUserAgent() !== cleanUa) ses.setUserAgent(cleanUa)
     installGoogleOAuthHeaderGuard(ses, { includeMuseOrigins: true })
+    if (!this.chunkUnsubscribers.has(accountId)) {
+      this.chunkUnsubscribers.set(accountId, observeMusePartitionChunks(ses, (url) => {
+        const prev = this.recentChunks.get(accountId) ?? []
+        this.recentChunks.set(accountId, [url, ...prev.filter((u) => u !== url)].slice(0, RECENT_MUSE_CHUNKS_LIMIT))
+      }))
+    }
     return { ses, cleanUa }
   }
 
@@ -1010,6 +1084,7 @@ export class MuseSessionManager {
   private async verifyAuthCheck(
     ses: Electron.Session, cleanUa: string, signal: AbortSignal
   ): Promise<MuseAuthCheckResult> {
+    const hints = buildChromeClientHints(chromeVersionFromUserAgent(cleanUa), inferPlatformFromUa(cleanUa))
     try {
       const res = await ses.fetch(`${MUSE_ORIGIN}/api/auth/check`, {
         method: 'POST',
@@ -1019,7 +1094,13 @@ export class MuseSessionManager {
           Accept: 'application/json',
           Origin: MUSE_ORIGIN,
           Referer: `${MUSE_ORIGIN}/`,
-          'User-Agent': cleanUa
+          'User-Agent': cleanUa,
+          'Sec-CH-UA': hints.secChUa,
+          'Sec-CH-UA-Mobile': '?0',
+          'Sec-CH-UA-Platform': hints.secChUaPlatform,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty'
         },
         body: '{}',
         signal
@@ -1203,33 +1284,89 @@ export class MuseSessionManager {
     })
   }
 
-  async previewWorkspaceFile(accountId: string, path: string): Promise<MuseWorkspaceFile> {
-    return this.readWorkspaceFile(accountId, path, false)
+  async previewWorkspaceFile(
+    accountId: string,
+    path: string,
+    options?: MuseWorkspaceFileRequestOptions
+  ): Promise<MuseWorkspaceFile> {
+    return this.readWorkspaceFile(accountId, path, false, options)
   }
 
-  private async readWorkspaceFile(accountId: string, path: string, download: boolean): Promise<MuseWorkspaceFile> {
+  private async readWorkspaceFile(
+    accountId: string,
+    path: string,
+    download: boolean,
+    options?: MuseWorkspaceFileRequestOptions & { mimeType?: string }
+  ): Promise<MuseWorkspaceFile> {
     const generation = this.generationFor(accountId)
     const { signal } = generation.controller
     if (generation.rebinding) await abortable(signal, () => generation.rebinding!)
-    const trimmed = path.trim()
-    const isHttp = /^https?:\/\//i.test(trimmed)
-    const isFsRaw = /^https?:\/\/[^/]+\/fs\/raw\//i.test(trimmed)
-    const fetchViaSession = () => fetchHttpWorkspaceFile(this.partitionFetch(accountId, signal), trimmed, download)
-    if (isHttp && !isFsRaw) return abortable(signal, fetchViaSession)
-    if (!(await this.hasSessionCookie(accountId, signal))) {
-      if (isHttp) return abortable(signal, fetchViaSession)
-      throw new Error('Muse account is not signed in')
+    const ref = parseMuseArtifactRef(path, {
+      ...options,
+      sessionId: options?.sessionId || this.sessions.get(accountId)?.activeSessionId || undefined
+    })
+    const isExternalHttp = Boolean(ref.path && /^https?:\/\//i.test(ref.path) && !/^https?:\/\/[^/]+\/fs\/raw\//i.test(ref.path))
+    const signedIn = await this.hasSessionCookie(accountId, signal)
+    if (!signedIn && !isExternalHttp) throw new Error('Muse account is not signed in')
+    if (signedIn) await this.prepareSession('muse', accountId, signal)
+    const httpFetch = this.partitionFetch(accountId, signal)
+    if (!signedIn) {
+      return abortable(signal, () => resolveMuseArtifactFile(ref, {
+        download,
+        httpFetch,
+        request: async () => { throw new Error('Muse account is not signed in') },
+        requestBinary: async () => { throw new Error('Muse account is not signed in') }
+      }))
     }
-    await this.prepareSession('muse', accountId, signal)
     const client = this.native.get(accountId)
-    try {
-      return await abortable(signal, () => download
-        ? downloadFsRawFile(client.gateway, trimmed)
-        : fetchFsRawPreview(client.gateway, trimmed))
-    } catch (error) {
-      signal.throwIfAborted()
-      if (isHttp) return abortable(signal, fetchViaSession)
-      throw error
+    const useNative = museTransportMode() === 'native'
+    return abortable(signal, () => resolveMuseArtifactFile(ref, {
+      download,
+      httpFetch,
+      request: async (method, params) => {
+        if (useNative) {
+          try {
+            await client.gateway.connect()
+            return unwrapMuseResult(await client.gateway.request(method, params, undefined, signal))
+          } catch (error) {
+            signal.throwIfAborted()
+            if (method !== 'fs.read') throw error
+          }
+        }
+        return abortable(signal, () => this.rpcRaw(accountId, method, params, signal))
+      },
+      requestBinary: async (method, params, timeoutMs, maxResponseBytes) => {
+        if (!useNative) throw new Error('Native binary gateway unavailable')
+        await client.gateway.connect()
+        return client.gateway.requestBinary(method, params, timeoutMs, maxResponseBytes)
+      }
+    }))
+  }
+
+  async downloadWorkspaceFile(
+    accountId: string,
+    request: MuseWorkspaceDownloadRequest
+  ): Promise<MuseWorkspaceDownloadResult> {
+    const file = await this.readWorkspaceFile(accountId, request.path ?? '', true, request)
+    const bytes = Buffer.from(file.dataBase64, 'base64')
+    if (file.truncated || bytes.byteLength !== file.byteLength) {
+      throw new Error('Muse did not return the complete file')
+    }
+    const filename = sanitizeDownloadFilename(request.name, file.path, file.mimeType || request.mimeType)
+    const options = {
+      title: nativeDisplayCopy('保存对话产物', 'Save conversation artifact'),
+      defaultPath: filename
+    }
+    const win = !this.window.isDestroyed() ? this.window : undefined
+    const picked = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options)
+    if (picked.canceled || !picked.filePath) return { ok: true as const, canceled: true as const }
+    await writeFile(picked.filePath, bytes)
+    return {
+      ok: true as const,
+      canceled: false as const,
+      filePath: picked.filePath,
+      filename,
+      byteLength: bytes.byteLength
     }
   }
 
@@ -1296,9 +1433,17 @@ export class MuseSessionManager {
     sendId?: string
   ): Promise<unknown> {
     if (method === MUSE_WORKSPACE_DOWNLOAD) {
-      const path = (params as { path?: unknown } | null)?.path
-      if (typeof path !== 'string') throw new TypeError('Invalid workspace download path')
-      return this.readWorkspaceFile(accountId, path, true)
+      const body = (params as Record<string, unknown> | null) ?? {}
+      const path = body['path']
+      if (path !== undefined && typeof path !== 'string') throw new TypeError('Invalid workspace download path')
+      if (typeof path !== 'string' && typeof body['artifactId'] !== 'string' && typeof body['name'] !== 'string') {
+        throw new TypeError('Invalid workspace download path')
+      }
+      return this.readWorkspaceFile(accountId, typeof path === 'string' ? path : '', true, {
+        artifactId: typeof body['artifactId'] === 'string' ? body['artifactId'] : undefined,
+        name: typeof body['name'] === 'string' ? body['name'] : undefined,
+        sessionId: typeof body['sessionId'] === 'string' ? body['sessionId'] : undefined
+      })
     }
     if (method === 'chat.stream') {
       const body = params && typeof params === 'object' ? params as Record<string, unknown> : {}
@@ -1555,6 +1700,10 @@ export class MuseSessionManager {
   destroyAccount(accountId: string): void {
     this.autoLogins.get(accountId)?.abort()
     this.autoLogins.delete(accountId)
+    this.chunkUnsubscribers.get(accountId)?.()
+    this.chunkUnsubscribers.delete(accountId)
+    this.recentChunks.delete(accountId)
+    this.quotaSnapshots.delete(accountId)
     const win = this.loginWindows.get(accountId)
     this.loginWindows.delete(accountId)
     if (win && !win.isDestroyed()) win.destroy()
@@ -1569,35 +1718,105 @@ export class MuseSessionManager {
     this.listeners.clear()
   }
 
-  private partitionFetch(accountId: string, signal?: AbortSignal) {
-    const ses = electronSession.fromPartition(partitionForAccount(accountId))
+  private partitionFetch(accountId: string, signal?: AbortSignal, opts?: { timeoutMs?: number }) {
+    const { ses, cleanUa } = this.configurePartitionSession(accountId)
+    const hints = buildChromeClientHints(chromeVersionFromUserAgent(cleanUa), inferPlatformFromUa(cleanUa))
     return async (url: string, init?: RequestInit) => {
-      const requestSignal = signal && init?.signal ? AbortSignal.any([signal, init.signal]) : signal ?? init?.signal
-      requestSignal?.throwIfAborted()
-      return ses.fetch(url, { credentials: 'include', ...init, signal: requestSignal })
+      const signals = [signal, init?.signal].filter((s): s is AbortSignal => Boolean(s))
+      const timeoutMs = opts?.timeoutMs
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let timeoutController: AbortController | undefined
+      if (timeoutMs && timeoutMs > 0) {
+        timeoutController = new AbortController()
+        timer = setTimeout(() => timeoutController!.abort(new MuseQuotaError('quota: request timed out', 'timeout')), timeoutMs)
+        signals.push(timeoutController.signal)
+      }
+      const requestSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+      try {
+        requestSignal?.throwIfAborted()
+        const method = (init?.method ?? 'GET').toUpperCase()
+        const additions: Record<string, string> = {}
+        if (/^https:\/\/(?:[a-z0-9-]+\.)?muse\.ai(?::|\/|$)/i.test(url)) {
+          additions['User-Agent'] = cleanUa
+          additions['Sec-CH-UA'] = hints.secChUa
+          additions['Sec-CH-UA-Mobile'] = '?0'
+          additions['Sec-CH-UA-Platform'] = hints.secChUaPlatform
+          additions['Sec-Fetch-Site'] = 'same-origin'
+          additions['Sec-Fetch-Dest'] = 'empty'
+          additions['Referer'] = `${MUSE_ORIGIN}/`
+          if (method !== 'GET' && method !== 'HEAD') {
+            // Electron 45 session.fetch requires Origin when overriding Sec-Fetch-Mode: cors.
+            additions['Origin'] = MUSE_ORIGIN
+            additions['Sec-Fetch-Mode'] = 'cors'
+          }
+        }
+        const headers = mergeMuseFetchHeaders(init?.headers, additions)
+        return await ses.fetch(url, { credentials: 'include', ...init, headers, signal: requestSignal })
+      } catch (error) {
+        if (timeoutController?.signal.aborted && !signal?.aborted && !init?.signal?.aborted) {
+          throw new MuseQuotaError('quota: request timed out', 'timeout')
+        }
+        throw error
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
     }
   }
 
   getQuota(accountId: string): MuseQuotaSnapshot | null {
-    return this.sessions.get(accountId)?.quota ?? null
+    return this.sessions.get(accountId)?.quota ?? this.quotaSnapshots.get(accountId) ?? null
   }
 
   async refreshQuota(accountId: string): Promise<MuseQuotaSnapshot> {
     const session = this.sessions.get(accountId)
     if (session?.quotaRead) return session.quotaRead
-    const { signal } = this.generationFor(accountId).controller
-    const request = abortable(signal, () => this.loadQuota(accountId, session, signal)).finally(() => {
+    const request = this.runQuotaRefresh(accountId).finally(() => {
       if (session?.quotaRead === request) session.quotaRead = undefined
     })
     if (session) session.quotaRead = request
     return request
   }
 
+  private async runQuotaRefresh(accountId: string): Promise<MuseQuotaSnapshot> {
+    for (let attempt = 0; attempt < 2 && !this.disposed; attempt++) {
+      const generation = this.generationFor(accountId)
+      const { signal } = generation.controller
+      try {
+        if (generation.rebinding) await abortable(signal, () => generation.rebinding!)
+        signal.throwIfAborted()
+        return await this.loadQuota(accountId, this.sessions.get(accountId), signal)
+      } catch (error) {
+        if (!signal.aborted || this.disposed) throw error
+        const activeLogin = this.loginWindows.get(accountId)
+        if (attempt === 0 && !(activeLogin && !activeLogin.isDestroyed())) continue
+        const prev = this.sessions.get(accountId)?.quota
+        return {
+          fetchedAt: Date.now(),
+          stale: Boolean(prev),
+          success: false,
+          subscription: prev?.subscription ?? null,
+          error: activeLogin ? 'Sign in to muse.ai first' : 'Muse connection updated; retry quota refresh',
+          errorCode: activeLogin ? 'signed_out' : 'aborted'
+        }
+      }
+    }
+    const prev = this.sessions.get(accountId)?.quota
+    return {
+      fetchedAt: Date.now(),
+      stale: Boolean(prev),
+      success: false,
+      subscription: prev?.subscription ?? null,
+      error: 'Muse session is unavailable',
+      errorCode: 'aborted'
+    }
+  }
+
   private async loadQuota(accountId: string, session: AccountSession | undefined, signal: AbortSignal): Promise<MuseQuotaSnapshot> {
-    const prev = session?.quota
+    const prev = session?.quota ?? this.quotaSnapshots.get(accountId)
     const publish = (snapshot: MuseQuotaSnapshot) => {
       signal.throwIfAborted()
-      if (session) session.quota = snapshot
+      this.quotaSnapshots.set(accountId, snapshot)
+      if (session && this.sessions.get(accountId) === session) session.quota = snapshot
       this.emit({ type: 'quota', accountId, snapshot })
       return snapshot
     }
@@ -1605,21 +1824,39 @@ export class MuseSessionManager {
       if (!(await this.hasSessionCookie(accountId, signal))) {
         return publish({
           fetchedAt: Date.now(), stale: Boolean(prev), success: false,
-          subscription: prev?.subscription ?? null, error: 'Sign in to muse.ai first'
+          subscription: prev?.subscription ?? null,
+          error: 'Sign in to muse.ai first',
+          errorCode: 'signed_out'
         })
       }
-      const fetch = this.partitionFetch(accountId, signal)
-      const native = await fetchSubscription(fetch, { includeAgreement: false, accountId, signal })
-      const invite = await fetchInviteSummary(fetch)
+      const fetch = this.partitionFetch(accountId, signal, { timeoutMs: QUOTA_REQUEST_TIMEOUT_MS })
+      const invitePromise = fetchInviteSummary(this.partitionFetch(accountId, signal, { timeoutMs: QUOTA_INVITE_TIMEOUT_MS }))
+      const native = await fetchSubscription(fetch, {
+        includeAgreement: false,
+        accountId,
+        signal,
+        extraChunkUrls: this.recentChunks.get(accountId)
+      })
+      const invite = await new Promise<Awaited<typeof invitePromise>>((resolve) => {
+        const timer = setTimeout(() => resolve(null), QUOTA_INVITE_GRACE_MS)
+        invitePromise.then((value) => {
+          clearTimeout(timer)
+          resolve(value)
+        })
+      })
       return publish({
         fetchedAt: native.fetchedAt, stale: false, success: native.success,
         subscription: native.subscription, inviteUsesRemaining: invite?.usesRemaining ?? null
       })
     } catch (error) {
       signal.throwIfAborted()
+      const errorCode: MuseQuotaErrorCode = error instanceof MuseQuotaError ? error.code : 'http'
+      const errorStatus = error instanceof MuseQuotaError ? error.status : undefined
       return publish({
         fetchedAt: Date.now(), stale: true, success: false, subscription: prev?.subscription ?? null,
-        error: (error instanceof Error ? error.message : String(error)).slice(0, 200)
+        error: sanitizeMuseQuotaErrorText(error instanceof Error ? error.message : String(error)),
+        errorCode,
+        ...(errorStatus ? { errorStatus } : {})
       })
     }
   }
