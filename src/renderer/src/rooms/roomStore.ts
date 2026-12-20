@@ -1,11 +1,11 @@
 import { create } from 'zustand'
-import { persist, type PersistStorage } from 'zustand/middleware'
+import { persist } from 'zustand/middleware'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
 import { getBridge } from '@/lib/bridge'
 import { cancelPlatformTurn, useBotStore } from '@/store/botStore'
-import { createSafeStorage, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
+import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
 import type { Bot } from '@/types'
 import {
   classifyRoomReply,
@@ -26,6 +26,8 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import { createShardedRoomStorage } from './roomStorage'
+import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
 
 export interface RoomTurnProgress {
@@ -58,44 +60,26 @@ function roomStorageBacking(): Storage | undefined {
 }
 
 const ROOMS_STORAGE_KEY = 'botark-collaboration-rooms'
-let storedRooms: {
-  backing: Storage
-  name: string
-  rooms?: CollabRoom[]
-  version?: number
-} | undefined
-const safeRoomStorage = createSafeStorage(roomStorageBacking, () => { storedRooms = undefined }, { debounceMs: 350 })
+let warnedRoomStorage = false
+const roomPersistence = createShardedRoomStorage({
+  name: ROOMS_STORAGE_KEY,
+  backing: roomStorageBacking,
+  onError: (error) => {
+    if (warnedRoomStorage) return
+    warnedRoomStorage = true
+    console.warn('[rooms] could not save collaboration rooms:', error instanceof Error ? error.name : 'error')
+  },
+  debounceMs: 350
+})
 
-export const flushRoomPersistence = safeRoomStorage.flush
+export const flushRoomPersistence = roomPersistence.flush
 
 export function clearRoomPersistence(): void {
-  storedRooms = undefined
-  safeRoomStorage.removeItem(ROOMS_STORAGE_KEY)
+  roomPersistence.storage.removeItem(ROOMS_STORAGE_KEY)
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener?.('pagehide', flushRoomPersistence)
-}
-
-const roomStorage: PersistStorage<Pick<RoomState, 'rooms'>> = {
-  getItem(name) {
-    const backing = roomStorageBacking()
-    const value = safeRoomStorage.getItem(name)
-    storedRooms = backing ? { backing, name } : undefined
-    return value ? JSON.parse(value) : null
-  },
-  setItem(name, item) {
-    const backing = roomStorageBacking()
-    if (!backing) return
-    const previous = storedRooms?.backing === backing && storedRooms.name === name ? storedRooms : undefined
-    if (previous?.rooms === item.state.rooms && previous.version === item.version) return
-    storedRooms = { backing, name, rooms: item.state.rooms, version: item.version }
-    safeRoomStorage.setItem(name, () => JSON.stringify(item))
-  },
-  removeItem(name) {
-    storedRooms = undefined
-    safeRoomStorage.removeItem(name)
-  }
 }
 
 export const useRooms = create<RoomState>()(
@@ -111,13 +95,10 @@ export const useRooms = create<RoomState>()(
     }),
     {
       name: ROOMS_STORAGE_KEY,
-      storage: roomStorage,
+      storage: roomPersistence.storage,
       partialize: (s) => ({ rooms: s.rooms }),
       onRehydrateStorage: () => (state) => {
-        if (state && storedRooms) {
-          storedRooms.rooms = state.rooms
-          storedRooms.version = 0
-        }
+        if (state) roomPersistence.rebindRestored(state.rooms)
       },
       merge: (persisted, current) => {
         const raw = persisted && typeof persisted === 'object' ? (persisted as { rooms?: unknown }) : {}
@@ -271,7 +252,7 @@ export function setRoomAdministrator(botId: string, enabled: boolean) {
   if (!enabled || !owner || !supportsCollabRooms(owner.platformId)) return
   const members = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map(initialMember)
   const room: CollabRoom = {
-    id: createId('room'), title: owner.name + ' · 管理员调度', coordinatorId: owner.id,
+    id: createId('room'), title: owner.name + COORDINATOR_ROOM_SUFFIX, coordinatorId: owner.id,
     members: reconcileRoomMemberList(members, bots, accounts).members,
     messages: [], brief: '', mode: 'auto', limit: 8, createdAt: Date.now()
   }
@@ -329,6 +310,35 @@ const runs = new Map<string, {
 }>()
 const activeAccounts = new Set<string>()
 const roomById = (id: string) => useRooms.getState().rooms.find((r) => r.id === id)
+
+const forwardedSpontaneousRefs = new Set<string>()
+
+/** Append a bot-initiated message (not a room turn reply) to every room the bot belongs to. */
+export function appendSpontaneousBotMessage(botId: string, text: string, refId?: string): void {
+  const body = text.trim()
+  if (!body) return
+  const state = useRooms.getState()
+  for (const room of state.rooms) {
+    const member = room.members.find((m) => m.botId === botId)
+    if (!member) continue
+    // Per-room dedupe on the source message id (re-delivered events must not double-post).
+    if (refId) {
+      const key = `${room.id}|${botId}|${refId}`
+      if (forwardedSpontaneousRefs.has(key) ||
+        room.messages.some((m) => m.authorBotId === botId && m.sourceMessageId === refId)) continue
+      forwardedSpontaneousRefs.add(key)
+      if (forwardedSpontaneousRefs.size > 4000) {
+        forwardedSpontaneousRefs.delete(forwardedSpontaneousRefs.values().next().value!)
+      }
+    }
+    // Append only — never submitBrief() (which would stop an active run and re-trigger room turns).
+    const post: RoomMessage = {
+      id: createId('post'), author: member.name, authorBotId: botId, text: body,
+      ...(refId ? { sourceMessageId: refId } : {}), createdAt: Date.now()
+    }
+    update(room.id, (r) => ({ ...r, messages: [...r.messages, post] }))
+  }
+}
 
 export const roomRunFinished = (id: string) => runs.get(id)?.finished
 
@@ -1077,6 +1087,10 @@ export async function submitBrief(
         reply = await pending
       } catch (error) {
         signal.throwIfAborted()
+        if (isSupersededTurnError(error)) {
+          useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [id]: undefined } }))
+          break
+        }
         failed.add(member.botId)
         const detail = error instanceof Error ? error.message : String(error)
         const delivered = error instanceof RoomTurnError && error.delivered

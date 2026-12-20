@@ -196,6 +196,8 @@ export function GeneralSettingsSection({
   const [newGroupName, setNewGroupName] = useState('')
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
   const [editingGroupName, setEditingGroupName] = useState('')
+  const cancelGroupRename = useRef(false)
+  const composingGroupRename = useRef(false)
 
   const [confirmWipeCreds, setConfirmWipeCreds] = useState(false)
   const [confirmResetAll, setConfirmResetAll] = useState(false)
@@ -344,7 +346,7 @@ export function GeneralSettingsSection({
           />
         </div>
 
-        <div className="flex items-center justify-between px-4 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
           <div>
             <p className="text-[14px] font-medium text-ink">{tr('Language')}</p>
             <p className="text-[12px] text-ink-muted">{tr('Choose the display language')}</p>
@@ -355,7 +357,11 @@ export function GeneralSettingsSection({
             onValueChange={setLocale}
             options={[
               { value: 'zh', label: '简体中文' },
-              { value: 'en', label: 'English' }
+              { value: 'en', label: 'English' },
+              { value: 'ja', label: '日本語' },
+              { value: 'es', label: 'Español' },
+              { value: 'ko', label: '한국어' },
+              { value: 'ca', label: 'Català' }
             ]}
           />
         </div>
@@ -437,11 +443,20 @@ export function GeneralSettingsSection({
                       autoFocus
                       value={editingGroupName}
                       onChange={(e) => setEditingGroupName(e.target.value)}
+                      onCompositionStart={() => { composingGroupRename.current = true }}
+                      onCompositionEnd={() => { composingGroupRename.current = false }}
                       onBlur={() => {
-                        if (editingGroupName.trim()) renameGroup(g.id, editingGroupName.trim())
+                        if (!cancelGroupRename.current && editingGroupName.trim()) renameGroup(g.id, editingGroupName.trim())
                         setEditingGroupId(null)
                       }}
                       onKeyDown={(e) => {
+                        if (composingGroupRename.current || e.nativeEvent.isComposing || e.keyCode === 229) return
+                        if (e.key === 'Escape') {
+                          e.preventDefault()
+                          cancelGroupRename.current = true
+                          setEditingGroupId(null)
+                          return
+                        }
                         if (e.key === 'Enter') {
                           if (editingGroupName.trim()) renameGroup(g.id, editingGroupName.trim())
                           setEditingGroupId(null)
@@ -461,6 +476,8 @@ export function GeneralSettingsSection({
                     size="sm"
                     variant="ghost"
                     onClick={() => {
+                      cancelGroupRename.current = false
+                      composingGroupRename.current = false
                       setEditingGroupId(g.id)
                       setEditingGroupName(g.name)
                     }}

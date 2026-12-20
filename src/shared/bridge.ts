@@ -176,8 +176,13 @@ export interface MuseBridge {
   }): Promise<unknown>
   previewWorkspaceFile(
     accountId: string,
-    path: string
-  ): Promise<{ path: string; mimeType: string; dataBase64: string; byteLength: number }>
+    path: string,
+    options?: import('./ipc').MuseWorkspaceFileRequestOptions
+  ): Promise<{ path: string; mimeType: string; dataBase64: string; byteLength: number; truncated?: boolean }>
+  downloadWorkspaceFile?(
+    accountId: string,
+    request: import('./ipc').MuseWorkspaceDownloadRequest
+  ): Promise<import('./ipc').MuseWorkspaceDownloadResult>
   uploadWorkspaceFile(
     accountId: string,
     args: { filename: string; mimeType: string; dataBase64: string }
@@ -329,6 +334,11 @@ export interface MobileSyncBridge {
   onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
   onSendRoomCommand(listener: (command: MobileRoomSendCommand) => MobileSendResult): () => void
   onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
+  onDecideDecisionCommand?(
+    listener: (
+      command: import('./mobileSync').MobileDecisionDecideCommand
+    ) => Promise<import('./mobileSync').MobileDecisionDecideResult> | import('./mobileSync').MobileDecisionDecideResult
+  ): () => void
 }
 
 export interface VaultBridge {

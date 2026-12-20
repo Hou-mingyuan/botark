@@ -1,5 +1,5 @@
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
-import { DISPATCH_MCP_CHANNEL } from '@shared/dispatchMcp'
+import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
 import type { GeminiEvent } from '@shared/gemini'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
@@ -113,8 +113,10 @@ const bridge: BotHubBridge = {
     openExternal: (url) => ipcRenderer.invoke(MUSE_CHANNELS.openExternal, url),
     openHttps: (url) => ipcRenderer.invoke(MUSE_CHANNELS.openHttps, url),
     selectOption: (request) => ipcRenderer.invoke(MUSE_CHANNELS.selectOption, request),
-    previewWorkspaceFile: (accountId, path) =>
-      ipcRenderer.invoke(MUSE_CHANNELS.previewWorkspaceFile, accountId, path),
+    previewWorkspaceFile: (accountId, path, options) =>
+      ipcRenderer.invoke(MUSE_CHANNELS.previewWorkspaceFile, accountId, path, options),
+    downloadWorkspaceFile: (accountId, request) =>
+      ipcRenderer.invoke(MUSE_CHANNELS.downloadWorkspaceFile, accountId, request),
     uploadWorkspaceFile: (accountId, args) =>
       ipcRenderer.invoke(MUSE_CHANNELS.uploadWorkspaceFile, accountId, args),
     syncIdentity: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.syncIdentity, accountId),
@@ -299,7 +301,12 @@ const bridge: BotHubBridge = {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
   },
   dispatchMcp: {
-    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request)
+    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
   },
   mobileSync: {
     getState: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.getState),
@@ -361,6 +368,23 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
+    },
+    onDecideDecisionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileDecisionDecideCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileDecisionDecideResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not resolve the decision'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.decideDecisionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
     }
   },
   vault: {

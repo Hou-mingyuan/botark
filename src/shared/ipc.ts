@@ -92,6 +92,8 @@ export const MUSE_CHANNELS = {
   selectOption: 'bothub:muse:select-option',
   /** fs.raw preview for workspace image/file paths. */
   previewWorkspaceFile: 'bothub:muse:files:preview',
+  /** Full artifact/file download with native save dialog. */
+  downloadWorkspaceFile: 'bothub:muse:files:download',
   /** Chunked fs.write eager upload → file_ref path. */
   uploadWorkspaceFile: 'bothub:muse:files:upload',
   /** Fetch Muse virtual avatar & persona identity (identity / peers.avatar / IDENTITY.md). */
@@ -157,6 +159,21 @@ export interface MuseMediaPartView {
   imageId?: string
   mimeType?: string
 }
+
+export interface MuseWorkspaceFileRequestOptions {
+  artifactId?: string
+  name?: string
+  sessionId?: string
+}
+
+export interface MuseWorkspaceDownloadRequest extends MuseWorkspaceFileRequestOptions {
+  path?: string
+  mimeType?: string
+}
+
+export type MuseWorkspaceDownloadResult =
+  | { ok: true; canceled: true }
+  | { ok: true; canceled: false; filePath: string; filename: string; byteLength: number }
 
 export type MuseRichWidgetView =
   | {
@@ -351,6 +368,7 @@ export type MuseMainEvent =
       messageId: string
       text: string
       done: boolean
+      spontaneous?: boolean
       widgets?: MuseOptionWidgetView[]
       richWidgets?: MuseRichWidgetView[]
       tools?: MuseToolCallView[]
@@ -385,12 +403,16 @@ export type MuseMainEvent =
   | { type: 'identity'; accountId: string; identity: MuseIdentityView }
 
 /** Renderer-safe quota snapshot (no cookies/tokens). */
+export type MuseQuotaErrorCode = 'signed_out' | 'action_not_found' | 'parse' | 'http' | 'challenge' | 'timeout' | 'aborted'
+
 export interface MuseQuotaSnapshot {
   fetchedAt: number
   stale: boolean
   success: boolean
   subscription: MuseSubscriptionView | null
   error?: string
+  errorCode?: MuseQuotaErrorCode
+  errorStatus?: number
   inviteUsesRemaining?: number | null
 }
 
@@ -2162,18 +2184,26 @@ export interface GeminiWebAuthStatus {
   error?: string
 }
 
+export interface GeminiWebSendAttachment {
+  name: string
+  mimeType: string
+  size: number
+  dataBase64?: string
+}
+
 export interface GeminiWebSendRequest {
   accountId: string
   conversationId: string
   sessionId?: string
   text: string
+  attachments?: GeminiWebSendAttachment[]
   clientMessageId?: string
   gemId?: string
 }
 
 export type GeminiWebSendResponse =
   | { ok: true; sessionId: string; messageId: string }
-  | { ok: false; status: number; message: string }
+  | { ok: false; status: number; message: string; code?: string }
 
 export interface GeminiWebRpcRequest {
   accountId: string

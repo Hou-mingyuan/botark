@@ -18,13 +18,13 @@ import {
 } from './botNaming'
 import {
   ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, deliveryAfterError,
-  formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT,
-  SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
+  formatDeliveryError, hasLostAttachments, isSupersededTurnError, sanitizePersisted, SEND_HARD_TIMEOUT_MS,
+  SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
 } from './delivery'
 import { createShardedWorkspaceStorage } from './workspaceStorage'
 import {
   antigravityHistory, cueHistory, dotHistory, dsBotHistory, geminiWebHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages, orcaHistory,
-  mergeIncomingReply, mergeReplyDelta, museHistory, reconcileOrcaHistory, sameChatMessage
+  mergeIncomingReply, mergeReplyDelta, museHistory, reconcileOrcaHistory, sameChatMessage, type HydratedMergeOptions
 } from './historyNormalizers'
 import { historyRefreshCoordinator, historyScopeKey, type HistoryRefreshReason } from './historyRefresh'
 import { cancelPlatformTurn } from './platformCancel'
@@ -223,7 +223,7 @@ export interface BotHubState {
   /** Create a bot (and any new accounts/group), select it, and connect its accounts. */
   addBot: (input: NewBotInput) => string
   addAccountsToBot: (botId: string, drafts: AccountDraft[]) => void
-  renameBot: (botId: string, name: string) => void
+  renameBot: (botId: string, name: string, opts?: { lock?: boolean }) => void
   setBotAvatar: (botId: string, avatar: string | undefined) => void
   setBotCharacter: (botId: string, character: { shape?: string; color?: string }) => void
   /** Delete a bot; accounts no other bot uses are signed out and dropped. */
@@ -506,7 +506,13 @@ export const useBotStore = create<BotHubState>()(
     return { selection, before, target: { ...bot, activeSessionId: sessionId } }
   }
 
-  const commitHistory = (bot: Bot, selection: symbol, before: ChatMessage[], history: ChatMessage[]) => {
+  const commitHistory = (
+    bot: Bot,
+    selection: symbol,
+    before: ChatMessage[],
+    history: ChatMessage[],
+    mergeOptions?: HydratedMergeOptions
+  ) => {
     if (!isCurrentSession(bot, selection)) return
     historyRefreshCoordinator.markHydrated(bot)
     set((state) => {
@@ -517,7 +523,7 @@ export const useBotStore = create<BotHubState>()(
       transcriptTransitions.delete(bot.id)
       const local = (state.messages[bot.id] ?? []).filter((m) => !previous?.has(m.id))
       return {
-        messages: { ...state.messages, [bot.id]: mergeHydratedMessages(local, history, before) },
+        messages: { ...state.messages, [bot.id]: mergeHydratedMessages(local, history, before, mergeOptions) },
         accounts: applyAccountLive(state.accounts, bot.activeAccountId, 'online', ['offline', 'error'])
       }
     })
@@ -642,6 +648,8 @@ export const useBotStore = create<BotHubState>()(
         patchAccount(accountId, { status: 'offline', statusDetail: 'Signed out', unread: 0 })
       } catch (error) {
         patchAccount(accountId, { statusDetail: errorMessage(error) })
+      } finally {
+        await bridge?.muse?.setProxy?.(accountId, { mode: 'direct' }).catch(() => undefined)
       }
     }).finally(() => {
       accountCleanup.delete(accountId)
@@ -789,13 +797,13 @@ export const useBotStore = create<BotHubState>()(
     await historyRefreshCoordinator.run(historyScopeKey(bot), selection, async () => {
       if (!isCurrent()) return
       const before = get().messages[bot.id] ?? []
-      const applyHydrated = (hydrated: ChatMessage[] | undefined) => {
+      const applyHydrated = (hydrated: ChatMessage[] | undefined, mergeOptions?: HydratedMergeOptions) => {
         if (!hydrated || !isCurrent()) return
         historyRefreshCoordinator.markHydrated(bot)
         set((s) => {
           if (!isCurrent()) return s
           return {
-            messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before) },
+            messages: { ...s.messages, [bot.id]: mergeHydratedMessages(s.messages[bot.id] ?? [], hydrated, before, mergeOptions) },
             accounts: applyAccountLive(s.accounts, accountId, 'online', ['offline', 'error'])
           }
         })
@@ -862,7 +870,7 @@ export const useBotStore = create<BotHubState>()(
           case 'meta-muse': {
             if (!bot.activeSessionId || !bridge.muse?.loadSessionHistory) return
             const rows = await bridge.muse.loadSessionHistory(accountId, bot.activeSessionId)
-            applyHydrated(museHistory(rows, bot.id, accountId))
+            applyHydrated(museHistory(rows, bot.id, accountId), { turnMediaDedup: true })
             return
           }
           case 'hark': {
@@ -998,6 +1006,8 @@ export const useBotStore = create<BotHubState>()(
         updateMessage(botId, messageId, deliveryAfterError(accepted, 'no-reply', error.message || NO_REPLY_TEXT))
       } else if (late && !accepted) {
         updateMessage(botId, messageId, { delivery: 'no-reply', error: SEND_TIMEOUT_TEXT })
+      } else if (isSupersededTurnError(error)) {
+        updateMessage(botId, messageId, { delivery: 'superseded', error: undefined })
       } else {
         updateMessage(botId, messageId, deliveryAfterError(accepted, 'other', errorMessage(error)))
       }
@@ -1450,9 +1460,9 @@ export const useBotStore = create<BotHubState>()(
       for (const id of newIds) if (accounts[id]?.status === 'offline') void get().connectAccount(id)
     },
 
-    renameBot: (botId, name) => {
+    renameBot: (botId, name, opts) => {
       const trimmed = name.trim()
-      if (trimmed) patchBot(botId, () => ({ name: trimmed }))
+      if (trimmed) patchBot(botId, () => ({ name: trimmed, nameLocked: opts?.lock ?? true }))
     },
 
     setBotAvatar: (botId, avatar) => patchBot(botId, () => ({ avatar })),
@@ -1826,7 +1836,9 @@ export const useBotStore = create<BotHubState>()(
       } catch (error) {
         // Unlock the chips so the user can pick again; keep the reason visible.
         markChosen(undefined)
-        updateMessage(botId, optId, { delivery: 'failed', error: errorMessage(error) })
+        updateMessage(botId, optId, isSupersededTurnError(error)
+          ? { delivery: 'superseded', error: undefined }
+          : { delivery: 'failed', error: errorMessage(error) })
       }
     },
 
@@ -1860,7 +1872,7 @@ export const useBotStore = create<BotHubState>()(
         .catch((error) => reportHistoryError(target, selection, error))
       if (!rows) return
       if (!isCurrentSession(target, selection)) return
-      commitHistory(target, selection, before, museHistory(rows, botId, bot.activeAccountId))
+      commitHistory(target, selection, before, museHistory(rows, botId, bot.activeAccountId), { turnMediaDedup: true })
     },
 
     startNewMuseSession: async (botId) => {
@@ -2615,7 +2627,7 @@ export const useBotStore = create<BotHubState>()(
           nextBots[exactIdx] = {
             ...prev,
             name:
-              isGenericGrokName(prev.name) && agent.name
+              !prev.nameLocked && isGenericGrokName(prev.name) && agent.name
                 ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
@@ -2642,7 +2654,7 @@ export const useBotStore = create<BotHubState>()(
           claimedBotIds.add(prev.id)
           nextBots[placeholderIdx] = {
             ...prev,
-            name: agent.name ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
+            name: agent.name && !prev.nameLocked ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
@@ -2847,7 +2859,7 @@ export const useBotStore = create<BotHubState>()(
           nextBots[exactIdx] = {
             ...prev,
             name:
-              isGenericDsBotName(prev.name) && agent.name
+              !prev.nameLocked && isGenericDsBotName(prev.name) && agent.name
                 ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
@@ -2873,7 +2885,7 @@ export const useBotStore = create<BotHubState>()(
           claimedBotIds.add(prev.id)
           nextBots[placeholderIdx] = {
             ...prev,
-            name: agent.name
+            name: agent.name && !prev.nameLocked
               ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
               : prev.name,
             selectedAgentId: agent.id,
