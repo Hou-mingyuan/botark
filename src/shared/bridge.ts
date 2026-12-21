@@ -1,4 +1,15 @@
+import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
+import type {
+  TodayAuthStatus,
+  TodayImportRequest,
+  TodayMessagesRequest,
+  TodayMessagesResult,
+  TodayRpcRequest,
+  TodayRpcResult,
+  TodaySendRequest,
+  TodaySendResult
+} from './today'
 import type { SlackBridge } from './slack'
 import type { WorkspaceBridge } from './workspace'
 import type { PortalBridge } from './workspacePortal'
@@ -239,6 +250,18 @@ export interface HarkBridge {
   onEvent(listener: (event: HarkMainEvent) => void): () => void
 }
 
+export interface TodayBridge {
+  authStatus(accountId: string): Promise<TodayAuthStatus>
+  listAccounts(): Promise<TodayAuthStatus[]>
+  importCredentials(request: TodayImportRequest): Promise<TodayAuthStatus>
+  clearAuth(accountId: string): Promise<TodayAuthStatus>
+  sendMessage(request: TodaySendRequest): Promise<TodaySendResult>
+  messages(request: TodayMessagesRequest): Promise<TodayMessagesResult>
+  rpc(request: TodayRpcRequest): Promise<TodayRpcResult>
+  openLogin(accountId: string): Promise<TodayAuthStatus>
+  cancelLogin?(accountId: string): Promise<void>
+}
+
 export interface DotBridge {
   openLogin(request: DotOpenLoginRequest): Promise<DotAuthStatus>
   cancelLogin(accountId: string): Promise<DotAuthStatus>
@@ -367,6 +390,7 @@ export interface BotHubBridge {
   readonly grok: GrokBridge
   readonly hark: HarkBridge
   readonly dot: DotBridge
+  readonly today?: TodayBridge
   readonly hermes: HermesBridge
   readonly antigravity: AntigravityBridge
   readonly geminiWeb?: GeminiWebBridge
@@ -374,9 +398,11 @@ export interface BotHubBridge {
   readonly dsBot?: DsBotBridge
   readonly orca?: OrcaBridge
   readonly mobileSync?: MobileSyncBridge
+  readonly peerSync?: import('./peerSync').PeerSyncBridge
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
   readonly dispatchMcp?: DispatchMcpBridge
+  readonly credentialVault?: CredentialVaultBridge
   readonly vault?: VaultBridge
 }

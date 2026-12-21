@@ -3,6 +3,7 @@ import { getNativeDisplayLocale, setNativeDisplayLocale } from './nativeDisplayC
 import { registerSlackIpc, stopSlack } from './slack/slackIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from './mcp/hub'
 import { registerWorkspacePortalIpc, stopWorkspacePortals } from './mcp/workspacePortal'
+import { disposeCredentialBroker, registerCredentialVaultIpc } from './credentials/credentialIpc'
 import { maybeStartDispatchConnectorFromEnv, registerDispatchMcpIpc, stopDispatchConnector } from './mcp/dispatchIpc'
 import { join } from 'node:path'
 import { app, autoUpdater, BrowserWindow, ipcMain, Menu, shell } from 'electron'
@@ -31,6 +32,9 @@ import { registerDsBotIpc } from './dsbot/dsBotIpc'
 import { registerOrcaIpc, cancelAllOrcaRuns } from './orca/orcaIpc'
 import { cancelAllDsBotRuns } from './dsbot/dsBotClient'
 import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer } from './mobileSync/mobileSyncIpc'
+import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
+import { registerTodayIpc } from './today/todayIpc'
+import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
 import { hardenVaultFilePermissions, registerVaultIpc } from './securityVault'
@@ -266,6 +270,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
   cancelHarkWatch('*')
@@ -276,6 +281,7 @@ app.on('before-quit', (event) => {
   cancelAllDsBotRuns('*')
   cancelAllOrcaRuns('*')
   stopCueAccountWatch('*')
+  todayCancelLogin()
   disposeAllMuseManagers()
   const cleanup = Promise.allSettled([
     stopSlack(),
@@ -283,6 +289,7 @@ app.on('before-quit', (event) => {
     stopWorkspacePortals(),
     stopDispatchConnector({ awaitPending: true }),
     stopMobileSyncServer(),
+    stopPeerSync(),
     closeAllLocalProxyBridges()
   ])
   const deadline = new Promise<void>((resolve) => {
@@ -313,12 +320,15 @@ app.whenReady().then(async () => {
   registerGeminiWebIpc()
   registerDsBotIpc()
   registerOrcaIpc(() => mainWindow)
+  registerTodayIpc(() => mainWindow)
   registerMobileSyncIpc()
+  registerPeerSyncIpc()
   void autoStartMobileSyncServer()
   registerVaultIpc()
   registerWorkspaceIpc(() => mainWindow)
   registerWorkspacePortalIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)
+  registerCredentialVaultIpc(() => mainWindow)
   void maybeStartDispatchConnectorFromEnv()
   registerSlackIpc(() => mainWindow)
   registerDisplayIpc()

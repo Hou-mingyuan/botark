@@ -1,3 +1,9 @@
+import {
+  CREDENTIAL_VAULT_CHANNEL,
+  CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
+  CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL,
+  type CredentialOpenWebSessionEvent
+} from '@shared/credentialVault'
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
 import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
 import type { GeminiEvent } from '@shared/gemini'
@@ -18,6 +24,7 @@ import {
   HARK_CHANNELS,
   HERMES_CHANNELS,
   ORCA_CHANNELS,
+  TODAY_CHANNELS,
   MUSE_CHANNELS,
   UPDATE_CHANNELS,
   VAULT_CHANNELS,
@@ -34,6 +41,7 @@ import {
   type MuseMainEvent,
   type UpdateStatusEvent
 } from '@shared/ipc'
+import { PEER_SYNC_CHANNELS, type PeerInbound, type PeerSyncStateView } from '@shared/peerSync'
 import {
   MOBILE_SYNC_CHANNELS,
   type MobileRelayCommand,
@@ -181,6 +189,17 @@ const bridge: BotHubBridge = {
       return () => ipcRenderer.removeListener(DOT_CHANNELS.event, handler)
     }
   },
+  today: {
+    authStatus: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.authStatus, accountId),
+    listAccounts: () => ipcRenderer.invoke(TODAY_CHANNELS.listAccounts),
+    importCredentials: (request) => ipcRenderer.invoke(TODAY_CHANNELS.importCredentials, request),
+    clearAuth: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.clearAuth, accountId),
+    sendMessage: (request) => ipcRenderer.invoke(TODAY_CHANNELS.sendMessage, request),
+    messages: (request) => ipcRenderer.invoke(TODAY_CHANNELS.messages, request),
+    rpc: (request) => ipcRenderer.invoke(TODAY_CHANNELS.rpc, request),
+    openLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.openLogin, accountId),
+    cancelLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.cancelLogin, accountId)
+  },
   hermes: {
     configure: (request) => ipcRenderer.invoke(HERMES_CHANNELS.configure, request),
     detectLocal: (baseUrl) => ipcRenderer.invoke(HERMES_CHANNELS.detectLocal, baseUrl),
@@ -295,7 +314,7 @@ const bridge: BotHubBridge = {
   },
   workspace: {
     manage: (scope, request) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, request),
-    run: (scope, tool, args, recipient) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient })
+    run: (scope, tool, args, recipient, caller) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient, ...(caller ? { caller } : {}) })
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
@@ -306,6 +325,47 @@ const bridge: BotHubBridge = {
       const handler = () => listener()
       ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
+  },
+  peerSync: {
+    getState: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.getState),
+    start: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.start),
+    stop: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.stop),
+    rotateInvite: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.rotateInvite),
+    pair: (token) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.pair, token),
+    accept: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.accept, peerId),
+    decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
+    revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
+    send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
+    createRoom: (title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, title),
+    addRoomMember: (roomId, peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.addRoomMember, roomId, peerId),
+    renameRoom: (roomId, title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.renameRoom, roomId, title),
+    leaveRoom: (roomId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.leaveRoom, roomId),
+    sendRoom: (roomId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, roomId, body),
+    setRoomMuted: (roomId, muted) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomMuted, roomId, muted),
+    setRoomArchived: (roomId, archived) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomArchived, roomId, archived),
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.stateChanged, handler)
+    },
+    onInbound: (listener) => {
+      const handler = (_event: unknown, payload: PeerInbound) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.inbound, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.inbound, handler)
+    }
+  },
+  credentialVault: {
+    request: (request) => ipcRenderer.invoke(CREDENTIAL_VAULT_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler) }
+    },
+    onOpenWebSession: (listener) => {
+      const handler = (_event: unknown, payload: CredentialOpenWebSessionEvent) => listener(payload)
+      ipcRenderer.on(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler) }
     }
   },
   mobileSync: {

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { isGroupChatBot } from '@/lib/sidebarSections'
 import { useT, t } from '@/lib/i18n'
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
@@ -17,7 +18,18 @@ import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
 import type { SettingsActivity } from './SettingsView'
 
 const PURGED_VAULT_STORES = new Set([
-  'proxy', 'proxy-pool', 'grok-tokens', 'dot-tokens', 'cue-tokens', 'hermes-accounts', 'dsbot-accounts', 'secrets-vault'
+  'proxy',
+  'proxy-pool',
+  'grok-tokens',
+  'dot-tokens',
+  'cue-tokens',
+  'hermes-accounts',
+  'dsbot-accounts',
+  'secrets-vault',
+  'credential-vault',
+  'credential-bitwarden',
+  'credential-policies',
+  'credential-audit'
 ])
 
 async function purgeCredentials() {
@@ -77,7 +89,8 @@ async function purgeCredentials() {
     antigravity: bridge?.antigravity,
     cue: bridge?.cue,
     'ds-bot': bridge?.dsBot,
-    orca: bridge?.orca
+    orca: bridge?.orca,
+    today: bridge?.today
   }
   const grokSessionIds = listGrokAuthAccountIds()
   for (const id of grokSessionIds) {
@@ -122,7 +135,7 @@ async function purgeCredentials() {
       await bridge.webViews.clearPartition(id)
     })))
     // Include retained pool assignments and platform records outside the current Bot list.
-    await Promise.all((['dot', 'grok', 'cue', 'gemini', 'gemini-web', 'hermes', 'ds-bot', 'orca'] as const).map(async (platform) => {
+    await Promise.all((['dot', 'grok', 'cue', 'gemini', 'gemini-web', 'hermes', 'ds-bot', 'orca', 'today'] as const).map(async (platform) => {
       const auth = authBridges[platform]
       if (!auth?.clearAuth) return
       await attempt(PLATFORM_LABELS[platform], async () => {
@@ -141,6 +154,17 @@ async function purgeCredentials() {
     })
   }
 
+  await attempt(t('Password Vault'), async () => {
+    const credentialVault = bridge?.credentialVault
+    if (!credentialVault) return
+    const result = await credentialVault.request({ op: 'purge' })
+    if (!result.operationResult?.ok) {
+      throw new Error(result.operationResult?.message || t('Could not clear the security vault'))
+    }
+    if (result.lockState !== 'unconfigured' || result.entries.length > 0 || result.bitwarden.configured) {
+      throw new Error(t('Could not clear the security vault'))
+    }
+  })
   await attempt(t('Security vault'), clearVaultCredentials)
   const vault = bridge?.vault
   if (vault?.status) {
@@ -433,7 +457,7 @@ export function GeneralSettingsSection({
         </div>
         <ul className="divide-y divide-line">
           {groups.map((g) => {
-            const count = bots.filter((b) => b.groupId === g.id).length
+            const count = bots.filter((b) => b.groupId === g.id && !isGroupChatBot(b)).length
             const isEditing = editingGroupId === g.id
             return (
               <li key={g.id} className="flex items-center justify-between px-4 py-2.5 text-[13px]">

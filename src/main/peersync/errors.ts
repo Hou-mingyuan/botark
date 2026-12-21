@@ -27,6 +27,18 @@ export type PeerSyncErrorCode =
   | 'store-unreadable'
   | 'store-full'
   | 'store-conflict'
+  | 'handshake'
+  | 'dial'
+  | 'dm-blocked'
+  | 'unsupported'
+  | 'rate-limited'
+  | 'outbox-full'
+  | 'room-invalid'
+  | 'room-signature'
+  | 'room-full'
+  | 'room-forbidden'
+  | 'room-epoch'
+  | 'room-conflict'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode

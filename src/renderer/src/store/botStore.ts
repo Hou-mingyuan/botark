@@ -11,6 +11,7 @@ import { createSeed } from '@/data/seed'
 import { t } from '@/lib/i18n'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
 import { getEventBot } from '@/services/sessionEvents'
+import { usePeerSelection } from '@/services/peerSelection'
 import {
   disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
   isCuePlaceholderAgentId, isGenericDsBotName, isGenericGrokName, materializeAccounts,
@@ -139,6 +140,7 @@ export interface BotHubState {
   settingsOpen: boolean
   settingsTab:
     | 'overview'
+    | 'bot-connections'
     | 'general'
     | 'muse-accounts'
     | 'dot-accounts'
@@ -151,9 +153,12 @@ export interface BotHubState {
     | 'cue-accounts'
     | 'ds-bot-accounts'
     | 'orca-accounts'
+    | 'today-accounts'
     | 'mcp-hub'
     | 'dispatch-mcp'
+    | 'credential-vault'
     | 'mobile-sync'
+    | 'peer-sync'
     | 'proxy-pool'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
   activeDocument: import('@/components/chat/NativeDocumentDialog').NativeDocumentTarget | null
@@ -197,6 +202,7 @@ export interface BotHubState {
     open: boolean,
     tab?:
       | 'overview'
+      | 'bot-connections'
       | 'general'
       | 'muse-accounts'
       | 'dot-accounts'
@@ -209,9 +215,12 @@ export interface BotHubState {
       | 'cue-accounts'
       | 'ds-bot-accounts'
       | 'orca-accounts'
+      | 'today-accounts'
       | 'mcp-hub'
       | 'dispatch-mcp'
+      | 'credential-vault'
       | 'mobile-sync'
+      | 'peer-sync'
       | 'proxy-pool'
   ) => void
   openPalette: (query?: string) => void
@@ -369,6 +378,13 @@ export const useBotStore = create<BotHubState>()(
 
   const patchBot = (botId: string, patch: (bot: Bot) => Partial<Bot>) =>
     set((state) => ({ bots: state.bots.map((b) => (b.id === botId ? { ...b, ...patch(b) } : b)) }))
+
+  const setBotIsGroup = (bot: Bot, isGroup: boolean): Bot => {
+    if (isGroup) return bot.isGroup ? bot : { ...bot, isGroup: true }
+    if (!bot.isGroup) return bot
+    const { isGroup: _removed, ...rest } = bot
+    return rest
+  }
 
   // An account or session can be selected again while an earlier request for it is still pending.
   const sessionSelections = new Map<string, symbol>()
@@ -636,7 +652,8 @@ export const useBotStore = create<BotHubState>()(
               : platformId === 'gemini-web' ? bridge?.geminiWeb
               : platformId === 'cue' ? bridge?.cue
               : platformId === 'ds-bot' ? bridge?.dsBot
-              : platformId === 'orca' ? bridge?.orca : undefined
+              : platformId === 'orca' ? bridge?.orca
+              : platformId === 'today' ? bridge?.today : undefined
             await platformBridge?.clearAuth?.(accountId)
           } finally {
             if (platformId === 'grok') (adapter as { clearAuth?: (id: string) => void })?.clearAuth?.(accountId)
@@ -944,7 +961,7 @@ export const useBotStore = create<BotHubState>()(
     const key = JSON.stringify([botId, messageId])
     const attempt = attempts.begin(key)
     if (!attempt) return
-    const abortController = bot.platformId === 'orca' ? new AbortController() : undefined
+    const abortController = bot.platformId === 'orca' || bot.platformId === 'today' ? new AbortController() : undefined
     if (abortController) {
       let controllers = orcaDeliveryAborts.get(botId)
       if (!controllers) {
@@ -1000,8 +1017,16 @@ export const useBotStore = create<BotHubState>()(
       if (!current || current.delivery === 'sent') return
       if (error instanceof SendTimeoutError) {
         updateMessage(botId, messageId, { delivery: 'no-reply', error: SEND_STILL_PENDING_TEXT })
-      } else if (abortController?.signal.aborted && error instanceof DOMException && error.name === 'AbortError') {
-        updateMessage(botId, messageId, deliveryAfterError(accepted, 'other', '已停止 Orca 运行'))
+      } else if (
+        abortController?.signal.aborted &&
+        ((error instanceof DOMException && error.name === 'AbortError') ||
+          (error instanceof Error && error.name === 'AbortError'))
+      ) {
+        updateMessage(
+          botId,
+          messageId,
+          deliveryAfterError(accepted, 'other', bot.platformId === 'today' ? t('Today run stopped') : '已停止 Orca 运行')
+        )
       } else if (error instanceof AdapterError && error.code === 'no-reply') {
         updateMessage(botId, messageId, deliveryAfterError(accepted, 'no-reply', error.message || NO_REPLY_TEXT))
       } else if (late && !accepted) {
@@ -1129,6 +1154,7 @@ export const useBotStore = create<BotHubState>()(
       }),
 
     selectBot: (botId) => {
+      usePeerSelection.getState().clear()
       const prevBotId = get().selectedBotId
       const prevWebOpen = get().webSessionOpen
       set((state) => {
@@ -1848,7 +1874,7 @@ export const useBotStore = create<BotHubState>()(
       const selection = sessionSelections.get(botId)
       get().finishReply(botId)
       setChatActionError(botId)
-      if (bot.platformId === 'orca') {
+      if (bot.platformId === 'orca' || bot.platformId === 'today') {
         const controllers = orcaDeliveryAborts.get(botId)
         if (controllers) {
           orcaDeliveryAborts.delete(botId)
@@ -2186,6 +2212,7 @@ export const useBotStore = create<BotHubState>()(
               name: string
               avatarShape?: string
               avatarColor?: string
+              isGroup?: boolean
             }>
             bindConversationAgent?: (c: string, a: string, accId?: string) => void
           }
@@ -2194,14 +2221,19 @@ export const useBotStore = create<BotHubState>()(
       const prevAgentId = botBefore.selectedAgentId
       const changed = prevAgentId !== trimmed
       if (changed) transcriptTransitions.delete(botId)
-      const nextBot = {
+      const nextIsGroup = botBefore.platformId === 'ds-bot'
+        ? trimmed.startsWith('room:')
+        : matchedAgent
+          ? matchedAgent.isGroup === true
+          : !changed && botBefore.isGroup === true
+      const nextBot = setBotIsGroup({
         ...botBefore,
         selectedAgentId: trimmed,
         ...(prevAgentId && changed ? { activeSessionId: undefined } : {}),
         ...(matchedAgent?.avatarShape ? { avatarShape: matchedAgent.avatarShape } : {}),
         ...(matchedAgent?.avatarColor ? { avatarColor: matchedAgent.avatarColor } : {}),
         ...(botBefore.name === 'Grok Bot' && matchedAgent?.name ? { name: matchedAgent.name } : {})
-      }
+      }, nextIsGroup)
       if (!shallow(botBefore, nextBot)) {
         set((s) => ({
           ...(changed ? clearedSession(s, botBefore) : {}),
@@ -2480,6 +2512,7 @@ export const useBotStore = create<BotHubState>()(
                 description?: string
                 avatarShape?: string
                 avatarColor?: string
+                isGroup?: boolean
               }>
             >
             listCachedAgents?: (id: string) => Array<{
@@ -2488,6 +2521,7 @@ export const useBotStore = create<BotHubState>()(
               description?: string
               avatarShape?: string
               avatarColor?: string
+              isGroup?: boolean
             }>
             bindConversationAgent?: (convId: string, agentId: string, accId?: string) => void
           }
@@ -2624,7 +2658,7 @@ export const useBotStore = create<BotHubState>()(
         if (exactIdx >= 0) {
           const prev = nextBots[exactIdx]!
           claimedBotIds.add(prev.id)
-          nextBots[exactIdx] = {
+          nextBots[exactIdx] = setBotIsGroup({
             ...prev,
             name:
               !prev.nameLocked && isGenericGrokName(prev.name) && agent.name
@@ -2633,7 +2667,7 @@ export const useBotStore = create<BotHubState>()(
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
-          }
+          }, agent.isGroup === true)
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
           unmatchedAgents.push(agent)
@@ -2652,14 +2686,14 @@ export const useBotStore = create<BotHubState>()(
         if (placeholderIdx >= 0) {
           const prev = nextBots[placeholderIdx]!
           claimedBotIds.add(prev.id)
-          nextBots[placeholderIdx] = {
+          nextBots[placeholderIdx] = setBotIsGroup({
             ...prev,
             name: agent.name && !prev.nameLocked ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
-          }
+          }, agent.isGroup === true)
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
           const newBotId = createId('bot')
@@ -2672,6 +2706,7 @@ export const useBotStore = create<BotHubState>()(
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
             selectedAgentId: agent.id,
             description: agent.description ?? '',
+            ...(agent.isGroup ? { isGroup: true } : {}),
             platformId: 'grok',
             groupId: targetGroupId,
             accountIds: [accountId],
@@ -2735,6 +2770,7 @@ export const useBotStore = create<BotHubState>()(
               description?: string
               avatarShape?: string
               avatarColor?: string
+              isGroup?: boolean
             }>
             refreshAgents?: (accId: string) => Promise<
               Array<{
@@ -2743,6 +2779,7 @@ export const useBotStore = create<BotHubState>()(
                 description?: string
                 avatarShape?: string
                 avatarColor?: string
+                isGroup?: boolean
               }>
             >
             bindConversationAgent?: (convId: string, agentId: string, accId?: string) => void
@@ -2856,7 +2893,7 @@ export const useBotStore = create<BotHubState>()(
         if (exactIdx >= 0) {
           const prev = nextBots[exactIdx]!
           claimedBotIds.add(prev.id)
-          nextBots[exactIdx] = {
+          nextBots[exactIdx] = setBotIsGroup({
             ...prev,
             name:
               !prev.nameLocked && isGenericDsBotName(prev.name) && agent.name
@@ -2865,7 +2902,7 @@ export const useBotStore = create<BotHubState>()(
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
-          }
+          }, agent.isGroup === true || agent.id.startsWith('room:'))
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
           unmatchedAgents.push(agent)
@@ -2883,7 +2920,7 @@ export const useBotStore = create<BotHubState>()(
         if (placeholderIdx >= 0) {
           const prev = nextBots[placeholderIdx]!
           claimedBotIds.add(prev.id)
-          nextBots[placeholderIdx] = {
+          nextBots[placeholderIdx] = setBotIsGroup({
             ...prev,
             name: agent.name && !prev.nameLocked
               ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
@@ -2892,7 +2929,7 @@ export const useBotStore = create<BotHubState>()(
             description: agent.description ?? prev.description,
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
-          }
+          }, agent.isGroup === true || agent.id.startsWith('room:'))
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
           const newBotId = createId('bot')
@@ -2907,6 +2944,7 @@ export const useBotStore = create<BotHubState>()(
               accountSuffix
             ),
             emoji: isGroup ? '👥' : '🐋',
+            ...(isGroup ? { isGroup: true } : {}),
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
             selectedAgentId: agent.id,
@@ -3478,6 +3516,7 @@ export const useBotStore = create<BotHubState>()(
         await bridge?.hermes?.clearAuth?.('*').catch(() => undefined)
         await bridge?.dsBot?.clearAuth?.('*').catch(() => undefined)
         await bridge?.orca?.clearAuth?.('*').catch(() => undefined)
+        await bridge?.today?.clearAuth?.('*').catch(() => undefined)
         await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
         await bridge?.vault?.clearAll?.().catch(() => undefined)
         try {

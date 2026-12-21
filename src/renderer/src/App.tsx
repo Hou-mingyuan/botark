@@ -4,7 +4,11 @@ import { adapterRegistry } from '@adapters/registry'
 import { ChatArea } from '@/components/chat/ChatArea'
 import { AppShell } from '@/components/layout/AppShell'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
+import { PeerDmView } from '@/components/peers/PeerDmView'
+import { PeerRoomView } from '@/components/peers/PeerRoomView'
+import { PeerPairingDialog } from '@/components/peers/PeerPairingDialog'
 import { Sidebar } from '@/components/sidebar/Sidebar'
+import { usePeerSelection } from '@/services/peerSelection'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { UpdateBanner } from '@/components/update/UpdateBanner'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
@@ -53,6 +57,10 @@ export default function App() {
   const libraryOpen = usePromptStore((s) => s.libraryOpen)
   const paletteOpen = useBotStore((s) => s.paletteOpen)
   const selectedBotId = useBotStore((s) => s.selectedBotId)
+  const selectedPeerId = usePeerSelection((s) => s.selectedPeerId)
+  const selectedPeerRoomId = usePeerSelection((s) => s.selectedRoomId)
+  const creatingPeerRoom = usePeerSelection((s) => s.creatingRoom)
+  const pairingOpen = usePeerSelection((s) => s.pairingOpen)
   const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
   const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
   // Details slide open next to a selected bot or active collaboration room (and not while in Settings or Canvas).
@@ -83,7 +91,8 @@ export default function App() {
         account.platformId === 'antigravity' ||
         account.platformId === 'cue' ||
         account.platformId === 'ds-bot' ||
-        account.platformId === 'orca'
+        account.platformId === 'orca' ||
+        account.platformId === 'today'
       ) {
         void connectAccount(account.id)
       }
@@ -214,6 +223,16 @@ export default function App() {
     return startMcpAutoStart((scope, request) => workspace.manage(scope, request))
   }, [])
   useEffect(() => window.electron?.onOpenSettings?.(openSettingsFromMenu), [])
+  useEffect(
+    () =>
+      getBridge()?.credentialVault?.onOpenWebSession?.(({ botId, url }) => {
+        const state = useBotStore.getState()
+        if (!state.bots.some((bot) => bot.id === botId)) return
+        state.selectBot(botId)
+        useBotStore.getState().openWebSessionAt(url)
+      }),
+    []
+  )
   useEffect(() => {
     // Only resume an explicitly connected bridge after a renderer reload.
     if (sessionStorage.getItem('botark.slack.connected') !== '1') return
@@ -253,13 +272,13 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerRoomId ?? selectedPeerId ?? selectedBotId}>
               <Suspense fallback={null}>
                 {settingsOpen ? <SettingsView /> : canvasOpen ? (
                   <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
                     <WorkspaceCanvas />
                   </ErrorBoundary>
-                ) : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
+                ) : creatingPeerRoom ? <PeerRoomView /> : selectedPeerRoomId ? <PeerRoomView key={selectedPeerRoomId} roomId={selectedPeerRoomId} /> : selectedPeerId ? <PeerDmView key={selectedPeerId} peerId={selectedPeerId} /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
               </Suspense>
             </ErrorBoundary>
           }
@@ -283,6 +302,9 @@ export default function App() {
       </OnDemandMount>
       <OnDemandMount open={paletteOpen}>
         <CommandPalette />
+      </OnDemandMount>
+      <OnDemandMount open={pairingOpen}>
+        <PeerPairingDialog />
       </OnDemandMount>
     </>
   )
