@@ -22,6 +22,7 @@ export type PlatformId =
   | 'ds-bot'
   | 'gemini'
   | 'gemini-web'
+  | 'qwen'
   | 'orca'
   | 'today'
 
@@ -83,7 +84,7 @@ export interface OutgoingMessage {
    * After this a failure must not be reported as "not sent": a blind retry
    * would post the message twice.
    */
-  onAccepted?: () => void
+  onAccepted?: (sessionId?: string) => void
   /** Optional abort signal (e.g. Collaboration Room Stop) to cancel waiting for the turn. */
   signal?: AbortSignal
 }

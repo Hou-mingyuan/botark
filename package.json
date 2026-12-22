@@ -1,6 +1,6 @@
 {
   "name": "botark",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "private": false,
   "description": "BotArk — all your personal AI agents in one native desktop workspace",
   "main": "./out/main/index.js",
@@ -21,6 +21,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
+    "peer-sync-relay": "node scripts/peer-sync-relay.mjs",
     "test:e2e": "vitest run --config vitest.e2e.config.mts",
     "postinstall": "install-electron",
     "dist": "npm run build && electron-builder --config electron-builder.config.cjs",
