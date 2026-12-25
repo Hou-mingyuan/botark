@@ -168,6 +168,8 @@ export interface BotHubState {
   canvasOpen: boolean
   /** Active Workspace lens; notifications use it to know whether the Decision Inbox is visible. */
   canvasLens: 'overview' | 'artifacts'
+  /** Open the desktop Live Runs overview panel (Active Runs Registry) in the main pane. */
+  liveRunsOpen: boolean
   /** Open the dedicated Grok Bot-style Settings view in the main pane. */
   settingsOpen: boolean
   settingsTab:
@@ -235,6 +237,8 @@ export interface BotHubState {
   openCanvas: () => void
   closeCanvas: () => void
   setCanvasLens: (lens: 'overview' | 'artifacts') => void
+  openLiveRuns: () => void
+  closeLiveRuns: () => void
   setSettingsOpen: (
     open: boolean,
     tab?:
@@ -455,6 +459,28 @@ function findMessageIndex(list: ChatMessage[], messageId: string, accountId?: st
   return -1
 }
 
+export interface BotDeliveryLifecycleEvent {
+  type: 'start' | 'phase' | 'end'
+  botId: string
+  phase?: 'connecting' | 'streaming'
+}
+
+let botDeliveryObserver: ((event: BotDeliveryLifecycleEvent) => void) | undefined
+
+/** Observe direct bot-send delivery lifecycle transitions (used by the Dispatch MCP Active Runs bridge). */
+export function setBotDeliveryObserver(observer: ((event: BotDeliveryLifecycleEvent) => void) | undefined): void {
+  botDeliveryObserver = observer
+}
+
+function emitBotDelivery(event: BotDeliveryLifecycleEvent): void {
+  if (!botDeliveryObserver) return
+  try {
+    botDeliveryObserver(event)
+  } catch {
+    /* observers must never break message delivery */
+  }
+}
+
 export const useBotStore = create<BotHubState>()(
   persist((set, get) => {
   const updateMessage = (botId: string, messageId: string, patch: Partial<ChatMessage>) =>
@@ -613,7 +639,7 @@ export const useBotStore = create<BotHubState>()(
 
   const isBotChatVisible = (state: BotHubState, botId: string): boolean => {
     if (state.selectedBotId !== botId) return false
-    if (state.settingsOpen || state.canvasOpen || state.webSessionOpen) return false
+    if (state.settingsOpen || state.canvasOpen || state.liveRunsOpen || state.webSessionOpen) return false
     if (typeof document === 'undefined') return true
     if (document.visibilityState === 'hidden') return false
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
@@ -1160,6 +1186,7 @@ export const useBotStore = create<BotHubState>()(
     const key = JSON.stringify([botId, messageId])
     const attempt = attempts.begin(key)
     if (!attempt) return { ok: false, accepted: false, messageId }
+    emitBotDelivery({ type: 'start', botId, phase: 'connecting' })
     const abortController = bot.platformId === 'orca' || bot.platformId === 'today' ? new AbortController() : undefined
     if (abortController) {
       let controllers = orcaDeliveryAborts.get(botId)
@@ -1176,6 +1203,7 @@ export const useBotStore = create<BotHubState>()(
         controllers?.delete(abortController)
         if (controllers?.size === 0) orcaDeliveryAborts.delete(botId)
       }
+      emitBotDelivery({ type: 'end', botId })
     }
     const accountIsCurrent = watchAccount(message.accountId)
     const isCurrent = () => attempts.isCurrent(key, attempt) && accountIsCurrent() &&
@@ -1218,6 +1246,7 @@ export const useBotStore = create<BotHubState>()(
     const onAccepted = (sessionId?: string) => {
       if (accepted || !isCurrent()) return
       accepted = true
+      emitBotDelivery({ type: 'phase', botId, phase: 'streaming' })
       bindActiveSendSession(sessionId)
       hooks?.onAccepted?.()
       const current = get().messages[botId]?.find((m) => m.id === messageId)
@@ -1371,6 +1400,7 @@ export const useBotStore = create<BotHubState>()(
     webSessionTargetUrl: null,
     canvasOpen: false,
     canvasLens: 'overview',
+    liveRunsOpen: false,
     settingsOpen: false,
     settingsTab: 'overview',
     activeDocument: null,
@@ -1433,6 +1463,7 @@ export const useBotStore = create<BotHubState>()(
           selectedBotId: botId,
           settingsOpen: false,
           canvasOpen: false,
+          liveRunsOpen: false,
           webSessionOpen: nextWebSessionOpen,
           webSessionByBot: rememberedMap,
           webSessionTargetUrl: state.selectedBotId === botId ? state.webSessionTargetUrl : null,
@@ -1618,16 +1649,21 @@ export const useBotStore = create<BotHubState>()(
       }
     },
 
-    openCanvas: () => set({ canvasOpen: true, settingsOpen: false, canvasLens: 'overview' }),
+    openCanvas: () => set({ canvasOpen: true, liveRunsOpen: false, settingsOpen: false, canvasLens: 'overview' }),
 
     closeCanvas: () => set({ canvasOpen: false }),
 
     setCanvasLens: (canvasLens) => set({ canvasLens }),
 
+    openLiveRuns: () => set({ liveRunsOpen: true, canvasOpen: false, settingsOpen: false }),
+
+    closeLiveRuns: () => set({ liveRunsOpen: false }),
+
     setSettingsOpen: (open, tab) =>
       set((state) => ({
         settingsOpen: open,
         canvasOpen: open ? false : state.canvasOpen,
+        liveRunsOpen: open ? false : state.liveRunsOpen,
         settingsTab: tab ?? state.settingsTab
       })),
 
@@ -1660,6 +1696,7 @@ export const useBotStore = create<BotHubState>()(
           selectedBotId: null,
           settingsOpen: false,
           canvasOpen: false,
+          liveRunsOpen: false,
           webSessionOpen: false,
           webSessionTargetUrl: null
         })

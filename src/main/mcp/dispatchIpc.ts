@@ -35,6 +35,14 @@ import { DispatchAuditLog } from './dispatchAuditLog'
 import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
 import { effectiveDispatchTargets, isHardDeniedDispatchCategory, resolveDispatchCategoryPolicy, sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 import {
+  clearDispatchRuntimeState,
+  getActiveRunsRegistry,
+  getRendererRoomMessages,
+  listRendererRooms,
+  registerDispatchRuntimeIpc,
+  stopRendererRun
+} from './dispatchRuntimeBridge'
+import {
   dispatchTokenHashMatches,
   extractDispatchBearerToken,
   generateDispatchToken,
@@ -43,6 +51,7 @@ import {
   type DispatchAuthResult,
   type RunningDispatchServer
 } from './dispatchServer'
+import { registerLiveRunsIpc, resetLiveRunsIpcForTests } from './liveRunsIpc'
 import {
   loadDispatchMcpConfig,
   sanitizeDispatchMiniAppIds,
@@ -671,6 +680,10 @@ async function startConnectorInternal(
         getMiniAppService().callFromCaller(appId, input, caller, clientAddress, opts),
       checkMiniAppCallable: (appId, caller) => getMiniAppService().checkCallable(appId, caller),
       getMiniAppName: (appId) => getMiniAppService().store.get(appId)?.name,
+      activeRuns: getActiveRunsRegistry(),
+      listRooms: listRendererRooms,
+      getRoomMessages: getRendererRoomMessages,
+      stopRun: stopRendererRun,
       host,
       port,
       onActivity: touchConnector
@@ -864,6 +877,8 @@ function sanitizeNewTokenLabel(raw: unknown): string {
 
 export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void {
   currentOwner = owner
+  registerDispatchRuntimeIpc(owner)
+  registerLiveRunsIpc(owner, { stopLocalRun: (runId) => active?.server.stopLocalRun(runId) === true })
   if (registered) return
   registered = true
 
@@ -1194,6 +1209,8 @@ export function resetDispatchMcpForTests(): void {
   miniAppService?.stopAll()
   miniAppService = undefined
   auditLog = undefined
+  clearDispatchRuntimeState()
+  resetLiveRunsIpcForTests()
   hasVaultTunnelToken = false
   vaultTunnelTokenLoaded = false
   accessVerifier = undefined

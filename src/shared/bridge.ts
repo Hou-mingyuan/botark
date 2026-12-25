@@ -2,6 +2,7 @@ import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
 import type { NotificationsBridge } from './notifications'
 import type { OutboxBridge } from './outbox'
+import type { PromptTemplatesBridge } from './promptTemplates'
 import type { SchedulesBridge } from './schedules'
 import type {
   TodayAuthStatus,
@@ -111,9 +112,13 @@ import type {
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
   MobileRoomSendCommand,
+  MobileRoomSendConclusionCommand,
+  MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
   MobileSyncStateView,
+  MobileTranscriptExportCommand,
+  MobileTranscriptExportResult,
   MobileWorkspaceSnapshot
 } from './mobileSync'
 
@@ -362,11 +367,19 @@ export interface MobileSyncBridge {
   onCommand(listener: (command: MobileRelayCommand) => void): () => void
   onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
   onSendRoomCommand(listener: (command: MobileRoomSendCommand) => MobileSendResult): () => void
+  onSendConclusionCommand?(
+    listener: (command: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult
+  ): () => void
   onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
   onDecideDecisionCommand?(
     listener: (
       command: import('./mobileSync').MobileDecisionDecideCommand
     ) => Promise<import('./mobileSync').MobileDecisionDecideResult> | import('./mobileSync').MobileDecisionDecideResult
+  ): () => void
+  onExportTranscriptCommand?(
+    listener: (
+      command: MobileTranscriptExportCommand
+    ) => Promise<MobileTranscriptExportResult> | MobileTranscriptExportResult
   ): () => void
 }
 
@@ -411,10 +424,13 @@ export interface BotHubBridge {
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
   readonly dispatchMcp?: DispatchMcpBridge
+  readonly dispatchRuntime?: import('./dispatchMcp').DispatchRuntimeBridge
+  readonly dispatchRuns?: import('./dispatchMcp').DispatchRunsBridge
   readonly credentialVault?: CredentialVaultBridge
   readonly notifications?: NotificationsBridge
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
+  readonly promptTemplates?: PromptTemplatesBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
 }
