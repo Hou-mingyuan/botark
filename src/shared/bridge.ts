@@ -168,6 +168,8 @@ export interface MuseBridge {
   /** Show the hidden login window (manual checkpoint). False when none is open. */
   showLogin(accountId: string): Promise<boolean>
   getQuota(accountId: string): Promise<MuseQuotaSnapshot | null>
+  getBackgroundOnline?(accountId: string): Promise<boolean>
+  setBackgroundOnline?(accountId: string, enabled: boolean): Promise<boolean>
   refreshQuota(accountId: string): Promise<MuseQuotaSnapshot>
   getInvite(accountId: string): Promise<MuseInviteSnapshot | null>
   refreshInvite(accountId: string): Promise<MuseInviteSnapshot>
@@ -234,6 +236,10 @@ export interface UpdateBridge {
   version(): Promise<string>
   /** Re-open the dedicated update popup for the latest known update, if any. */
   openPrompt(): Promise<{ ok: true }>
+  /** Read the persisted background update-check preference (default: true). */
+  getAutoCheck(): Promise<{ autoCheckForUpdates: boolean }>
+  /** Persist and immediately apply the background update-check preference. */
+  setAutoCheck(enabled: boolean): Promise<{ autoCheckForUpdates: boolean }>
   onEvent(listener: (event: UpdateStatusEvent) => void): () => void
 }
 
@@ -427,6 +433,7 @@ export interface BotHubBridge {
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
+  readonly projects?: import('./projects').ProjectsBridge
   readonly dispatchMcp?: DispatchMcpBridge
   readonly dispatchRuntime?: import('./dispatchMcp').DispatchRuntimeBridge
   readonly dispatchRuns?: import('./dispatchMcp').DispatchRunsBridge

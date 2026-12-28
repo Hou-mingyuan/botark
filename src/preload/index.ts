@@ -67,8 +67,14 @@ import {
   type TrayStatusReport
 } from '@shared/tray'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
-import { WORKSPACE_CHANNEL } from '@shared/workspace'
+import {
+  WORKSPACE_CHANNEL,
+  WORKSPACE_RULE_PROMPT_CHANNEL,
+  WORKSPACE_RULE_PROMPT_RESPOND_CHANNEL,
+  type WorkspaceRulePromptPayload
+} from '@shared/workspace'
 import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
+import { PROJECTS_CHANNEL } from '@shared/projects'
 import { contextBridge, ipcRenderer } from 'electron'
 import type { BotHubBridge } from '@shared/bridge'
 import {
@@ -157,6 +163,8 @@ const bridge: BotHubBridge = {
     showLogin: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.showLogin, accountId),
     getQuota: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.getQuota, accountId),
     refreshQuota: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.refreshQuota, accountId),
+    getBackgroundOnline: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.getBackgroundOnline, accountId),
+    setBackgroundOnline: (accountId, enabled) => ipcRenderer.invoke(MUSE_CHANNELS.setBackgroundOnline, accountId, enabled),
     getInvite: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.getInvite, accountId),
     refreshInvite: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.refreshInvite, accountId),
     redeemInvite: (accountId, code) => ipcRenderer.invoke(MUSE_CHANNELS.redeemInvite, accountId, code),
@@ -206,6 +214,8 @@ const bridge: BotHubBridge = {
     install: () => ipcRenderer.invoke(UPDATE_CHANNELS.install),
     version: () => ipcRenderer.invoke(UPDATE_CHANNELS.version),
     openPrompt: () => ipcRenderer.invoke(UPDATE_CHANNELS.openPrompt),
+    getAutoCheck: () => ipcRenderer.invoke(UPDATE_CHANNELS.getAutoCheck),
+    setAutoCheck: (enabled) => ipcRenderer.invoke(UPDATE_CHANNELS.setAutoCheck, enabled),
     onEvent: (listener) => {
       const handler = (_event: unknown, payload: UpdateStatusEvent) => listener(payload)
       ipcRenderer.on(UPDATE_CHANNELS.event, handler)
@@ -418,10 +428,19 @@ const bridge: BotHubBridge = {
   },
   workspace: {
     manage: (scope, request) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, request),
-    run: (scope, tool, args, recipient, caller) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient, ...(caller ? { caller } : {}) })
+    run: (scope, tool, args, recipient, caller) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient, ...(caller ? { caller } : {}) }),
+    respondRulePrompt: (response) => ipcRenderer.invoke(WORKSPACE_RULE_PROMPT_RESPOND_CHANNEL, response),
+    onRulePrompt: (listener) => {
+      const handler = (_event: unknown, payload: WorkspaceRulePromptPayload) => listener(payload)
+      ipcRenderer.on(WORKSPACE_RULE_PROMPT_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(WORKSPACE_RULE_PROMPT_CHANNEL, handler) }
+    }
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
+  },
+  projects: {
+    request: (request) => ipcRenderer.invoke(PROJECTS_CHANNEL, request)
   },
   dispatchMcp: {
     request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request),
