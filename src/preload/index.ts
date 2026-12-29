@@ -91,6 +91,7 @@ import {
   HERMES_CHANNELS,
   ORCA_CHANNELS,
   TODAY_CHANNELS,
+  FO_CHANNELS,
   MUSE_CHANNELS,
   UPDATE_CHANNELS,
   VAULT_CHANNELS,
@@ -272,6 +273,15 @@ const bridge: BotHubBridge = {
     rpc: (request) => ipcRenderer.invoke(TODAY_CHANNELS.rpc, request),
     openLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.openLogin, accountId),
     cancelLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.cancelLogin, accountId)
+  },
+  fo: {
+    authStatus: (accountId) => ipcRenderer.invoke(FO_CHANNELS.authStatus, accountId),
+    listAccounts: () => ipcRenderer.invoke(FO_CHANNELS.listAccounts),
+    configure: (request) => ipcRenderer.invoke(FO_CHANNELS.configure, request),
+    clearAuth: (accountId) => ipcRenderer.invoke(FO_CHANNELS.clearAuth, accountId),
+    forgetConversation: (accountId) => ipcRenderer.invoke(FO_CHANNELS.forgetConversation, accountId),
+    ask: (request) => ipcRenderer.invoke(FO_CHANNELS.ask, request),
+    reply: (request) => ipcRenderer.invoke(FO_CHANNELS.reply, request)
   },
   hermes: {
     configure: (request) => ipcRenderer.invoke(HERMES_CHANNELS.configure, request),
@@ -488,6 +498,7 @@ const bridge: BotHubBridge = {
     accept: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.accept, peerId),
     decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
     revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
+    cancelDm: (peerId, id, retry) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.cancelDm, peerId, id, retry),
     send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
     createRoom: (title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, title),
     addRoomMember: (roomId, peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.addRoomMember, roomId, peerId),
